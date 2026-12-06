@@ -34,6 +34,8 @@ struct InspectedIndexInfo {
     std::string table_name;
     uint16_t col_idx = 0;
     std::string col_name;
+    std::vector<uint16_t> col_idxs;
+    std::vector<std::string> col_names;
     ColumnType key_type = ColumnType::Int64;
     uint16_t key_bytes = 0;
     uint32_t root_page_id = kInvalidPageId;
@@ -133,6 +135,8 @@ struct InspectedBTree {
     std::string index_name;
     std::string table_name;
     std::string col_name;
+    std::vector<uint16_t> col_idxs;
+    std::vector<std::string> col_names;
     ColumnType key_type = ColumnType::Int64;
     uint16_t key_bytes = 0;
     bool is_unique = false;

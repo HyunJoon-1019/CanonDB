@@ -12,10 +12,11 @@
 8KB 페이지, MVCC 스냅샷 격리, ARIES WAL 복구, B+Tree 인덱스를 바닥부터 직접 설계한 단일 파일 데이터베이스입니다. 모든 컬럼이 **고정 폭**이라는 제약을 끝까지 유지해, 슬롯 주소를 산술 한 번으로 구합니다.
 
 ```
-공개 헤더      4개     774줄
-내부 헤더     11개   1,194줄      ← 비공개
-구현부        12개   8,931줄      ← 비공개
-검증 테스트    2개   1,062줄      ← ctest 20 케이스, Debug · Release 전부 통과
+공개 헤더      4개     781줄
+내부 헤더     11개   1,282줄      ← 비공개
+구현부        12개  10,578줄      ← 비공개
+검증 테스트    3개   1,738줄      ← ctest 27 케이스, Debug · Release 전부 통과
+독립 검증기    1개   1,295줄      ← 명세만 근거로 .cdb/.cdb.wal 를 파싱
 드라이버      4종                  Python (DB-API 2.0) · Node · JDBC 4.2 · ODBC 3.8
 ```
 
@@ -121,6 +122,53 @@ if (db->Execute(txn, "INSERT INTO sensor VALUES (?, ?, ?, ?)", params).IsError()
 
 ---
 
+## 외부 도구에서 실제로 붙여 보기 (DBeaver + JDBC 4.2)
+
+드라이버가 "테스트를 통과한다" 와 "남의 도구가 아무것도 모른 채 붙여서 쓴다" 는 다른 이야기입니다. CanonDB 를 전혀 모르는 [DBeaver](https://dbeaver.io/) 에 JDBC 드라이버만 등록해서, 메타데이터 조회부터 LOB 읽기까지 어디까지 되는지 확인했습니다.
+
+등록은 Generic 드라이버로 끝납니다. 클래스 `com.canondb.jdbc.CanonDriver`, URL 템플릿 `jdbc:canondb:{file}`, 그리고 jar 하나입니다.
+
+| 드라이버 등록 | 드라이버 라이브러리 |
+| :---: | :---: |
+| ![드라이버 설정](docs/images/jdbc-01-driver-settings.png) | ![드라이버 jar](docs/images/jdbc-02-driver-library.png) |
+
+붙이고 나면 DBeaver 가 자기 방식대로 카탈로그를 캐묻습니다. 테이블 · 컬럼 · 기본 키 · 유니크 키 · 인덱스가 전부 올라오고, **Data Types 노드에 CanonDB 의 열 가지 타입이 그대로 뜹니다** — `getTypeInfo()` 가 엔진의 타입 체계를 그대로 돌려주고 있다는 뜻입니다. DDL 탭은 받아온 메타데이터만으로 `CREATE TABLE` 문을 다시 조립해 보여주는데, `CHAR(128)` 의 길이와 `CONSTRAINT "__pk_artifacts_doc_id" PRIMARY KEY (doc_id)` 까지 복원됩니다.
+
+| 내비게이터 메타데이터 | DDL 역조립 |
+| :---: | :---: |
+| ![메타데이터 트리](docs/images/jdbc-03-metadata-tree.png) | ![DDL 복원](docs/images/jdbc-04-ddl.png) |
+
+데이터 쪽은 LOB 가 관건이었습니다. 슬롯에는 20바이트 `LobRef` 만 들어 있고 실제 바이트는 다른 페이지 체인에 있으니, JDBC `getClob()`/`getBlob()` 가 그 체인을 따라가 길이와 CRC 를 확인한 뒤 내보내야 합니다. 그리드에 `metadata_json`(CLOB)과 `binary_payload`(BLOB)가 내용 그대로 뜨고, `NULL BLOB` 행도 `[NULL]` 로 구분됩니다.
+
+| 결과 그리드 | CLOB · BLOB 셀 |
+| :---: | :---: |
+| ![orders 그리드](docs/images/jdbc-05-orders-grid.png) | ![LOB 셀](docs/images/jdbc-06-lob-grid.png) |
+
+마지막으로 DBeaver 의 SQL 편집기에서 조인 · 집계 · 정렬을 한 번에 돌려봤습니다.
+
+```sql
+SELECT d.dept_name, COUNT(*) AS emp_cnt, SUM(e.salary) AS payroll
+  FROM departments d
+  INNER JOIN employees e ON d.dept_id = e.dept_id
+ GROUP BY d.dept_name
+ ORDER BY payroll DESC;
+```
+
+![JOIN + GROUP BY](docs/images/jdbc-08-join-groupby.png)
+
+5행이 `0.001s` 에 돌아옵니다. 메타데이터만으로 ER 다이어그램도 그려집니다.
+
+<details>
+<summary>ER 다이어그램 (메타데이터에서 자동 생성)</summary>
+
+![ER 다이어그램](docs/images/jdbc-07-diagram.png)
+
+</details>
+
+JDBC 드라이버는 순수 C11 ABI 위에 JNI 로 얹혀 있습니다. 그래서 이 화면들은 드라이버만 검증하는 게 아니라, **엔진 → C ABI → JNI → JDBC → 남의 GUI** 까지 네 겹의 경계가 전부 맞물려 있다는 확인이기도 합니다.
+
+---
+
 ## 문서
 
 | 문서 | 내용 |
@@ -134,10 +182,18 @@ if (db->Execute(txn, "INSERT INTO sensor VALUES (?, ?, ?, ?)", params).IsError()
 
 | 파일 | 내용 |
 |---|---|
-| [verification/test_canondb.cpp](verification/test_canondb.cpp) | 타입 거부, B+Tree 다단 분할, MVCC 격리, ARIES 복구, LOB 무결성, VACUUM 회수, BOM 처리, 스레드 스트레스 |
+| [verification/test_canondb.cpp](verification/test_canondb.cpp) | 타입 거부, B+Tree 다단 분할, MVCC 격리, ARIES 복구, LOB 무결성, VACUUM 회수, BOM 처리, 스레드 스트레스, SQL 확장, 바이트 리포트 회귀 |
 | [verification/test_c_api.c](verification/test_c_api.c) | 순수 C 로 작성한 C ABI 계약 검증 |
+| [verification/test_crash_injection.cpp](verification/test_crash_injection.cpp) | 지정 지점에서 프로세스를 죽이고 복구 불변식을 확인하는 결함 주입 |
+| [verification/verify_format.py](verification/verify_format.py) | 명세만 근거로 `.cdb` · `.cdb.wal` 를 파싱하는 독립 검증기 |
 
-CI 는 `windows-latest` · `ubuntu-latest` · `macos-latest` 에서 Debug · Release 로 빌드하고 ctest 20 케이스를 돌립니다. Release 에서는 벤치마크와 Python 드라이버 테스트를, 별도 잡에서 Clang ThreadSanitizer 빌드를 추가로 실행합니다. **이 공개 저장소에는 구현부가 없어 위 테스트가 빌드되지 않습니다** — 설계와 검증 범위를 보여주기 위해 함께 올려두었습니다.
+### 판정 기준을 구현 밖에 두기
+
+같은 코드로 쓰고 같은 코드로 읽는 왕복 테스트는, 구현이 명세와 전혀 다른 바이트를 써도 통과합니다. 그래서 포맷 검증은 **엔진 코드를 보지 않고 명세만 읽어 따로 쓴 파서**로 합니다. 헤더 CRC 범위, 카탈로그 직렬화, `row_stride` 계산, 페이지 수용량 불변식, B+Tree `max_keys` 공식과 `(key, RID)` 전순서, 8,172바이트를 넘는 LOB 청크 체인, WAL 프레임의 타입별 길이 공식을 문서에 적힌 그대로 재현해 실제 파일과 대조합니다. 이 검증기는 `ctest` 에 `CanonFormatVerifierPythonTest` 로 묶여 매번 돌아갑니다.
+
+실제로 이 방식으로 세 가지를 잡았습니다. 크래시 복구 뒤 `VACUUM` 이 데이터 페이지 체인을 끊어 **같은 테이블이 순차 스캔 98행 · 인덱스 스캔 117행**으로 갈리던 문제, WAL 중간 프레임의 1비트 손상이 **커밋된 트랜잭션을 아무 말 없이 버리던** 문제, 그리고 회수된 `LobRef` 상태가 명세에 없어 외부 파서가 손상으로 오판하던 문제입니다. 지금은 셋 다 `CanonByteReportRegressionTest` 가 걸고 있고, WAL 손상은 오프셋 · LSN · `txn_id` · 저장/계산 CRC 를 담아 오픈을 거부합니다.
+
+CI 는 `windows-latest` · `ubuntu-latest` · `macos-latest` 에서 Debug · Release 로 빌드하고 ctest 27 케이스를 돌립니다. Release 에서는 벤치마크와 Python 드라이버 테스트를, 별도 잡에서 Clang ThreadSanitizer 빌드를 추가로 실행합니다. **이 공개 저장소에는 구현부가 없어 위 테스트가 빌드되지 않습니다** — 설계와 검증 범위를 보여주기 위해 함께 올려두었습니다.
 
 ---
 

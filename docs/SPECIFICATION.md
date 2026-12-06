@@ -80,6 +80,7 @@ C++ 구조체 자연 정렬(8바이트 정렬) 기준 **`sizeof(FileHeaderPage) 
   오프셋 `+20`부터 `+20 + chunk_bytes - 1`까지의 **청크 페이로드(`chunk_bytes` bytes)** 만 검증합니다. (헤더 자체는 `page_type == 2` 및 `20 + chunk_bytes <= 8192` 범위 체크와 WAL 프레임 CRC로 보호됩니다.)
 - **직렬화 `blob` 포맷**:
   `next_table_id(4)` + `next_index_id(4)` + `table_count(4)` -> 각 테이블(`table_id(4)`, `first_page_id(4)`, `last_page_id(4)`, `name(len2 + bytes)`, `col_count(2)` -> 각 컬럼 `name(len2 + bytes)`, `type(1)`, `flags(1: bit0=NOT NULL, bit1=PK, bit2=UNIQUE)`, `char_len(2)`) -> `index_count(4)` -> 각 인덱스(`index_id(4)`, `table_id(4)`, `col_idx(2)`, `key_type(1)`, `is_unique(1)`, `key_bytes(2)`, `root_page_id(4)`, `name(len2 + bytes)`).
+  - **복합 인덱스 확장 섹션 (`"CMPX"`, 선택적)**: 복합 인덱스가 1개 이상 존재할 때만 `blob` 말미에 `0x434D5058(4 LE)` + `comp_count(4)` + `[index_id(4), col_count(2), col_idx_0(2), ...]` 가 추가됩니다(단일 컬럼 DB는 바이트 동일성 유지). 복합 인덱스 키(`key_bytes <= 256`)는 선언 순서대로 각 컬럼의 `storage_bytes` 를 패딩 없이 이어붙여 구성합니다.
 
 ---
 
@@ -134,7 +135,7 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
    - 컬럼 `i`의 NULL 비트는 `null_bmap[i >> 3] & (1 << (i & 7))` (`1` = `NULL`, `0` = non-NULL).
    - `NULL`인 경우 해당 컬럼의 payload 슬롯은 `0x00`으로 채워집니다.
 3. **Column Payload (`payload_bytes` bytes)**:
-   - 스키마 정의 순서대로 패딩 없이 밀집 배치되며, 각 컬럼의 `byte_offset`이 고정됩니다.
+   - 스키마 정의 순서대로 패딩 없이 밀집 배치되며, 각 컬럼의 `byte_offset`은 **Column Payload 시작점 기준 0-based 오프셋**으로 고정됩니다 (`레코드 슬롯 내 오프셋 = 24 + null_bitmap_bytes + col.byte_offset`).
 
 ---
 
@@ -163,6 +164,7 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
   `max_keys = (8192 - 24) / (key_size + 10)`
 - **복합 키 순서 (`(key, RID)`)**:
   중복 키(Non-Unique 인덱스 또는 MVCC 다중 버전)도 오버플로우 체인 없이 `CompareEncodedKeys` 1차 비교 + `(rid.page_id, rid.slot_idx)` 2차 tie-break로 엄격한 전순서를 유지합니다.
+  `CompareEncodedKeys`는 단순 `memcmp`가 아니라 컬럼 타입별 값 순서를 사용합니다 (`INT32`/`INT64`/`TIMESTAMP` 부호 있는 수치 비교, `UINT64` 부호 없는 수치 비교, `FLOAT64` IEEE-754 실수 비교, `BOOL` `0 < 1`, `UUID` 16B `memcmp`, `CHAR(N)` UTF-8 페이로드 길이 접두 디코딩 후 바이트 사전식 비교 + 동일 접두 시 짧은 길이 우선).
 
 ---
 
@@ -174,10 +176,10 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 
 | 오프셋 | 크기 | 필드명 | 설명 |
 | :--- | :--- | :--- | :--- |
-| `+0` | 4B | `first_page_id` | 첫 번째 `LobData` 페이지 ID (`byte_length == 0`이면 `0xFFFFFFFF`, 추가 페이지 할당 없음) |
-| `+4` | 8B | `byte_length` | 전체 LOB 객체의 정확한 바이트 크기 (`uint64_t` LE) |
-| `+12` | 4B | `crc32` | 전체 LOB 바이트 스트림의 IEEE CRC-32 |
-| `+16` | 4B | `flags` | 예약 (`0`) |
+| `+0` | 4B | `first_page_id` | 첫 번째 `LobData` 페이지 ID (`byte_length == 0` 또는 회수 완료 시 `0xFFFFFFFF`, 추가 페이지 할당 없음) |
+| `+4` | 8B | `byte_length` | 전체 LOB 객체의 정확한 바이트 크기 (`uint64_t` LE, 회수 시 이전 크기 보존 가능) |
+| `+12` | 4B | `crc32` | 전체 LOB 바이트 스트림의 IEEE CRC-32 (회수 시 이전 CRC 보존 가능) |
+| `+16` | 4B | `flags` | 비트 플래그: `0` = 정상 활성/미회수, 비트 `0` (`kLobFlagReclaimed = 1`) = 회수됨(죽은 MVCC 버전의 `LobData` 체인이 이미 프리 리스트로 반환됨; `first_page_id == 0xFFFFFFFF`) |
 
 #### `LobPageHeader` (20 bytes) + 청크 페이로드 (`<= 8,172 bytes`)
 
@@ -191,7 +193,7 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 | `+12` | 4B | `chunk_crc32` | 현 청크 페이로드(`+20 .. +20+chunk_bytes-1`) CRC-32 |
 | `+16` | 4B | `reserved` | `0` |
 
-- **무결성 검증 & 회수**: 읽기(`TupleHeap::ReadLob`) 시 모든 청크의 `chunk_crc32`, 순환 참조 여부, 전체 길이(`== LobRef::byte_length`), 전체 스트림 `LobRef::crc32`를 검증합니다. 모든 `LobData` 페이지 초기 쓰기는 `WalRecordType::PageInit`(`6`)으로 `old_bytes` 생략 기록되어 WAL 증폭 없이 1배수로 로깅되며, `ROLLBACK`·크래시 복구 Undo·스냅샷 안전 `UPDATE`/`DELETE` 커밋 및 `DROP TABLE`/`Checkpoint` 시 `free_page_head` 프리 리스트로 즉시 회수되어 재사용됩니다.
+- **무결성 검증 & 회수**: 읽기(`TupleHeap::ReadLob`) 시 모든 청크의 `chunk_crc32`, 순환 참조 여부, 전체 길이(`== LobRef::byte_length`), 전체 스트림 `LobRef::crc32`를 검증합니다. 모든 `LobData` 페이지 초기 쓰기는 `WalRecordType::PageInit`(`6`)으로 `old_bytes` 생략 기록되어 WAL 증폭 없이 1배수로 로깅되며, `ROLLBACK`·크래시 복구 Undo·스냅샷 안전 `UPDATE`/`DELETE` 커밋 및 `DROP TABLE`/`Checkpoint` 시 `free_page_head` 프리 리스트로 즉시 회수되어 재사용됩니다. 죽은 MVCC 버전(`xmax != 0`)에서 LOB가 회수된 경우 `LobRef`는 `first_page_id = 0xFFFFFFFF`, `flags |= 1`(`kLobFlagReclaimed`)로 표식되며, 크래시 복구(`RecoverFromWal`)에서도 이미 회수/재사용된 페이지를 가리키는 죽은 버전의 `LobRef`에 동일 표식을 정규화해 외부 파서가 손상으로 오판하지 않도록 합니다. (`FreePage` 타입 `7` WAL 레코드는 `VACUUM`/테이블 회수 등 트랜잭션/유지보수 경로에서 페이지 반환 시 기록되며, 즉시 프리 리스트 반환과 함께 `RecoverFromWal`에서 도달 가능성 검사로 최종 정합됩니다.)
 
 ---
 
@@ -274,9 +276,10 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 
 비정상 종료 후 재오픈 시 `Database::Open()`은 버퍼 풀과 카탈로그를 로드하기 전에 다음 절차를 실행합니다:
 
-1. **WAL 테일 검증 및 손상 테일 절단 (`WalManager::ReadAndRecover`)**:
+1. **WAL 테일 검증, 손상 감지 및 찢긴 테일 절단 (`WalManager::ReadAndRecover`)**:
    - `CNWL` 매직과 버전(`1`) 확인 후, 오프셋 `16`부터 순차적으로 프레임을 읽습니다.
-   - 헤더 미달(`< 8B`), `payload_len` 범위 초과, 페이로드 미달, CRC-32 불일치, `25 + 2*data_len != payload_len` 중 하나라도 만나면 그 직전 프레임 끝(`valid_bytes`)까지만 유효 로그로 채택하고 `std::filesystem::resize_file`로 **불완전/손상된 WAL 테일을 절단**(`truncated_corrupt_tail = true`)합니다.
+   - 파일 끝(EOF)에서 발생한 미완성 프레임(헤더 `< 8B` 또는 페이로드 미달 — 정상 크래시 중 찢긴 쓰기)은 직전 프레임 끝(`valid_bytes`)까지만 유효 로그로 채택하고 `std::filesystem::resize_file`로 테일을 조용히 절단(`truncated_corrupt_tail = true`)합니다.
+   - 반대로 **완전한 프레임 뒤에 후속 바이트/프레임이 존재하는데도 중간 프레임에서 `payload_len` 범위 초과 또는 CRC-32 불일치가 발생한 경우**(`corrupt_interior_frame = true`)에는 후속 커밋 트랜잭션이 조용히 유실되는 것을 막기 위해 기본 설정(`DbConfig::allow_corrupt_wal_truncation == false`)에서 `ErrorCode::CorruptedData`로 오픈을 거부하고 오프셋·CRC·유실 위험 `txn_id` 목록을 반환합니다. (명시적으로 `allow_corrupt_wal_truncation = true`를 설정한 경우에만 경고 로그 출력 후 절단 복구)
 2. **Pass 1 — Analysis & 용량 확보**:
    - 유효 레코드를 스캔하여 `CommitTxn`이 존재하는 `committed` 트랜잭션 집합을 구성하고, `PageDelta` / `PageInit`이 참조한 최대 `page_id + 1`만큼 `.cdb` 파일을 0-초기화 확장(`DiskManager::EnsurePageCapacity`)합니다.
 3. **Pass 2 — Redo (순방향 LSN)**:
@@ -299,10 +302,10 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 
 | 컴포넌트 | 동기화 수단 | 동작 설명 |
 | :--- | :--- | :--- |
-| `Database` 공개 API | `std::recursive_mutex` (`Impl::mu`) | `Execute`, `BeginTransaction`, `CommitTxn`, `RollbackTxn`, `Checkpoint`, `Stats`, `TableNames`, `GetTableSchema`, `Close` 진입 시 락 획득 |
-| 하위 스토리지 매니저 | 개별 `std::mutex` | `DiskManager::io_mu_`, `WalManager::mu_`, `BufferPoolManager::mu_`, `TxnManager::mu_` 보유 |
+| `Database` 공개 API | `std::shared_mutex` (`Impl::mu`) | `SELECT` · `EXPLAIN(SELECT)` · `Stats` · `TableNames` · `GetTableSchema` · `Inspect*` 는 공유 락(`shared_lock`), DML · DDL · `VACUUM` · `CHECKPOINT` · `Close` 는 배타 락(`unique_lock`) 획득 |
+| 하위 스토리지 매니저 | 개별 `std::mutex` + `std::atomic` | `DiskManager::io_mu_`, `WalManager::mu_`, `BufferPoolManager::mu_`, `TxnManager::mu_` 및 락-프리 카운터 보유 |
 
-- 다수의 `Transaction` 핸들이 동시에 생성되어 **각자의 스냅샷(Snapshot)** 을 유지한 채 읽기/쓰기를 교차 실행(`Execute(tx1, ...)` / `Execute(tx2, ...)`)할 수 있습니다. 문장 실행(`Database::Execute`)은 `Impl::mu`(`std::recursive_mutex`)로 직렬화되며, 동시성은 스냅샷 격리와 스레드 안전성을 보장하기 위한 것이고 읽기 병렬 처리량 확장을 목적으로 하지 않습니다.
+- 다수의 스레드에서 읽기 전용 질의(`SELECT` / `EXPLAIN`)를 `std::shared_lock` + WAL-free 스냅샷(`TxnManager::BeginReadOnlySnapshot`)으로 **완전 병렬 실행**할 수 있으며, `BufferPoolManager` 와 원자적 통계 카운터는 TSan 검증하에 스레드 안전합니다. 다수의 `Transaction` 핸들도 각자의 MVCC 스냅샷을 유지한 채 교차 실행할 수 있습니다.
 
 ### 6.2 Snapshot Isolation & First-Committer-Wins
 
@@ -323,8 +326,12 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 
 ### 6.3 프로세스 간 동시 접근 (File Sharing 정책)
 
-- **Windows**: `.cdb`와 `.cdb.wal` 모두 `CreateFileW(..., GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, ...)`로 열립니다. 즉, 하나의 프로세스가 쓰기 모드로 연 동안 다른 프로세스의 쓰기 오픈은 OS 수준에서 차단되며 읽기 공유만 허용됩니다.
-- **Linux / macOS**: `open(..., O_RDWR | O_CREAT, 0644)`를 사용하며 별도 커널 Advisory Lock(`flock`/`fcntl`)을 걸지 않습니다. 동일 `.cdb` 파일에 대한 다중 프로세스 동시 쓰기는 지원하지 않으며, **단일 프로세스 내 멀티스레드 / 단일 데몬 프로세스(예: Canon Studio 호스트)에서 여는 임베디드 모델**을 전제로 합니다.
+- **Windows**:
+  - 기본 쓰기 모드(`read_only == false`): `.cdb`와 `.cdb.wal` 모두 `CreateFileW(..., GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, ...)`로 열려 단일 라이터만 허용됩니다.
+  - 읽기 전용 모드(`DbConfig::read_only = true`): `GENERIC_READ` + `FILE_SHARE_READ | FILE_SHARE_WRITE` + `OPEN_EXISTING`으로 열리며, 동시 다중 리더(및 미복구 WAL 프레임이 없는 상태의 동시 조회)를 허용하고 모든 쓰기/DDL/`VACUUM`/`Checkpoint`를 거부합니다.
+- **Linux / macOS**:
+  - 기본 쓰기 모드: `open(..., O_RDWR | O_CREAT, 0644)` 후 `flock(fd, LOCK_EX | LOCK_NB)` 배타 잠금 획득.
+  - 읽기 전용 모드(`read_only = true`): `open(..., O_RDONLY)` 후 `flock(fd, LOCK_SH | LOCK_NB)` 공유 잠금 획득(미복구 WAL 프레임 존재 시 안전 거부).
 
 ---
 
@@ -332,13 +339,16 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 
 ### 7.1 지원 SQL 문법 요약
 
-- **DDL**: `CREATE TABLE [IF NOT EXISTS] <tbl> (<col> <TYPE> [NOT NULL] [PRIMARY KEY] [UNIQUE], ...)`, `CREATE [UNIQUE] INDEX <idx> ON <tbl> (<col>)`, `DROP TABLE [IF EXISTS] <tbl>`
+> **문법–테스트 동기화 규약**: 본 절에 기재된 모든 문법·연산자·유지보수 명령은 `tests/test_canondb.cpp` 및 `tools/verify_format.py` 에 대응 테스트가 존재해야 하며, 반대로 테스트로 고정되지 않은 문법은 본 절에 추가하지 않습니다.
+
+- **DDL**: `CREATE TABLE [IF NOT EXISTS] <tbl> (<col> <TYPE> [NOT NULL] [PRIMARY KEY] [UNIQUE], ...)`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <idx> ON <tbl> (<col1>[, <col2>...])` (`sum(storage_bytes) <= 256`), `DROP TABLE [IF EXISTS] <tbl>`, `DROP INDEX [IF EXISTS] <idx>`, `TRUNCATE [TABLE] <tbl>`
+- **유지보수**: `VACUUM`, `CHECKPOINT`
 - **DML**: `INSERT INTO <tbl> [(cols...)] VALUES (...), ...`, `UPDATE <tbl> SET col = lit, ... [WHERE ...]`, `DELETE FROM <tbl> [WHERE ...]`
-- **질의**: `SELECT [* | cols | AGG(...)] FROM <tbl> [alias] [INNER JOIN <tbl2> [alias2] ON <cond>] [WHERE <pred>] [GROUP BY <cols>] [ORDER BY <col> [ASC|DESC]] [LIMIT <n>]`, `EXPLAIN <SELECT ...>`
-  - 지원 집계 함수: `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`
-  - 지원 연산자: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN ... AND ...`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`
+- **질의**: `SELECT [DISTINCT] [* | cols | AGG(...) [AS alias]] FROM <tbl> [alias] [INNER JOIN <tbl2> [alias2] ON <cond>] [WHERE <pred>] [GROUP BY <cols>] [HAVING <pred>] [ORDER BY <col1> [ASC|DESC], ...] [LIMIT <n>] [OFFSET <m>]`, `EXPLAIN <SELECT ...>`
+  - 지원 집계 함수: `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)` (`SELECT` 및 `HAVING` 지원)
+  - 지원 연산자: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `[NOT] BETWEEN ... AND ...`, `[NOT] IN (<lit>, ...)`, `[NOT] LIKE <pattern>` (`%`, `_` UTF-8 지원, `'x%'` 접두 인덱스 범위 최적화), `AND`, `OR`, `NOT`, `IS [NOT] NULL`
   - **조인은 `INNER JOIN` 만 지원합니다.** `LEFT` · `RIGHT` · `FULL` · `OUTER` · `CROSS` · `NATURAL` 은 파서가 `SyntaxError`(`Unsupported JOIN type '...': only INNER JOIN is supported`)로 **거부**합니다. 과거에는 `FROM a LEFT JOIN b` 의 `LEFT` 가 테이블 별칭으로 삼켜져 조용히 `INNER JOIN` 으로 처리되었고, 짝 없는 왼쪽 행이 결과에서 사라져도 호출부가 알 수 없었습니다.
-- **트랜잭션 제어**: `BEGIN`, `COMMIT`, `ROLLBACK`
+- **트랜잭션 제어**: `BEGIN [TRANSACTION]`, `COMMIT`, `ROLLBACK`
 
 ### 7.2 표준 상태/에러 코드 (`ErrorCode` / `canon_status_t`)
 

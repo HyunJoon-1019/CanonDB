@@ -8,8 +8,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace canondb;
@@ -716,7 +718,11 @@ TEST(CanonVacuumAndReclaimTest, ReclaimsDeadTupleSlotsPagesAndReusesSpaceOnUpdat
     EXPECT_GT(size_bloated, size_initial * 3);
 
     // R1: VACUUM reclaims dead slots, unlinks dead index entries, frees empty pages & truncates file
-    ASSERT_TRUE(db->Execute("VACUUM;").IsOk());
+    auto vac1 = db->Execute("VACUUM;");
+    ASSERT_TRUE(vac1.IsOk()) << vac1.Error();
+    EXPECT_EQ(vac1.Value().affected_rows, 0u);
+    EXPECT_NE(vac1.Value().message.find("B)"), std::string::npos);
+    EXPECT_EQ(vac1.Value().message.rfind(" B)"), vac1.Value().message.size() - 3);
     const uint64_t size_reclaimed = std::filesystem::file_size(tmp.Path());
     EXPECT_LE(size_reclaimed, size_initial + kPageSize * 2);
 
@@ -921,4 +927,515 @@ TEST(CanonConcurrencyStressTest, MultiThreadTransactionsAndWriteConflictConsiste
 
     EXPECT_EQ(update_wins.load(), 1);
     EXPECT_EQ(write_conflicts.load(), kThreads - 1);
+}
+
+TEST(CanonSqlExtensionsTest, SupportsInLikeDistinctHavingMultiOrderByOffsetCompositeIndexAndCheckpoint) {
+    TempDb tmp("sql_ext");
+    {
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE sales ("
+            "id INT32 PRIMARY KEY, "
+            "dept CHAR(16) NOT NULL, "
+            "yr INT32 NOT NULL, "
+            "emp CHAR(16), "
+            "amount INT32 NOT NULL, "
+            "note CLOB);").IsOk());
+
+        ASSERT_TRUE(db->Execute(
+            "INSERT INTO sales VALUES "
+            "(1, 'eng', 2025, 'alice', 100, CLOB 'alpha-team'), "
+            "(2, 'eng', 2025, 'bob',   200, CLOB 'beta-core'), "
+            "(3, 'eng', 2026, 'carol', 150, CLOB '한국어테스트'), "
+            "(4, 'eng', 2026, NULL,     50, NULL), "
+            "(5, 'sales', 2025, 'dave', 300, CLOB 'apac-east'), "
+            "(6, 'sales', 2026, 'eve',   80, CLOB 'emea-west'), "
+            "(7, 'hr',   2025, NULL,    120, NULL);").IsOk());
+
+        // 1. IN (...) and NOT IN (...) with index optimization + NULL SQL semantics
+        auto exp_in = db->Execute("EXPLAIN SELECT id FROM sales WHERE id IN (1, 3, 5);");
+        ASSERT_TRUE(exp_in.IsOk()) << exp_in.Error();
+        std::string in_plan;
+        for (const auto& r : exp_in.Value().rows) in_plan += std::get<std::string>(r[0]) + "\n";
+        EXPECT_NE(in_plan.find("IndexInScan"), std::string::npos) << in_plan;
+
+        auto in_r = db->Execute("SELECT id FROM sales WHERE id IN (5, ?, 1) ORDER BY id ASC;", {Value{int32_t{3}}});
+        ASSERT_TRUE(in_r.IsOk()) << in_r.Error();
+        ASSERT_EQ(in_r.Value().rows.size(), 3u);
+        EXPECT_EQ(std::get<int32_t>(in_r.Value().rows[0][0]), 1);
+        EXPECT_EQ(std::get<int32_t>(in_r.Value().rows[1][0]), 3);
+        EXPECT_EQ(std::get<int32_t>(in_r.Value().rows[2][0]), 5);
+
+        auto nin_r = db->Execute("SELECT id FROM sales WHERE emp NOT IN ('alice', 'dave') ORDER BY id ASC;");
+        ASSERT_TRUE(nin_r.IsOk()) << nin_r.Error();
+        // NULL emp rows (4, 7) must not match NOT IN
+        ASSERT_EQ(nin_r.Value().rows.size(), 3u);
+        EXPECT_EQ(std::get<int32_t>(nin_r.Value().rows[0][0]), 2);
+        EXPECT_EQ(std::get<int32_t>(nin_r.Value().rows[1][0]), 3);
+        EXPECT_EQ(std::get<int32_t>(nin_r.Value().rows[2][0]), 6);
+
+        // NULL inside NOT IN yields empty result in SQL 3-valued logic
+        auto nin_null = db->Execute("SELECT id FROM sales WHERE dept NOT IN ('hr', NULL);");
+        ASSERT_TRUE(nin_null.IsOk());
+        EXPECT_TRUE(nin_null.Value().rows.empty());
+
+        // 2. Multi-column ORDER BY + LIMIT + OFFSET
+        auto mob = db->Execute("SELECT id, dept, amount FROM sales ORDER BY dept ASC, amount DESC LIMIT 3 OFFSET 1;");
+        ASSERT_TRUE(mob.IsOk()) << mob.Error();
+        ASSERT_EQ(mob.Value().rows.size(), 3u);
+        // Sorted by (dept ASC, amount DESC): (2,eng,200), (3,eng,150), (1,eng,100), (4,eng,50), (7,hr,120), (5,sales,300), (6,sales,80)
+        // Skipping first (id=2), next 3 are 3, 1, 4
+        EXPECT_EQ(std::get<int32_t>(mob.Value().rows[0][0]), 3);
+        EXPECT_EQ(std::get<int32_t>(mob.Value().rows[1][0]), 1);
+        EXPECT_EQ(std::get<int32_t>(mob.Value().rows[2][0]), 4);
+
+        auto off_only = db->Execute("SELECT id FROM sales ORDER BY id ASC OFFSET 5;");
+        ASSERT_TRUE(off_only.IsOk()) << off_only.Error();
+        ASSERT_EQ(off_only.Value().rows.size(), 2u);
+        EXPECT_EQ(std::get<int32_t>(off_only.Value().rows[0][0]), 6);
+        EXPECT_EQ(std::get<int32_t>(off_only.Value().rows[1][0]), 7);
+
+        // 3. DISTINCT (including NULL deduplication + ORDER BY guard)
+        auto dist_dept = db->Execute("SELECT DISTINCT dept FROM sales ORDER BY dept DESC;");
+        ASSERT_TRUE(dist_dept.IsOk()) << dist_dept.Error();
+        ASSERT_EQ(dist_dept.Value().rows.size(), 3u);
+        EXPECT_EQ(std::get<std::string>(dist_dept.Value().rows[0][0]), "sales");
+        EXPECT_EQ(std::get<std::string>(dist_dept.Value().rows[1][0]), "hr");
+        EXPECT_EQ(std::get<std::string>(dist_dept.Value().rows[2][0]), "eng");
+
+        auto dist_emp = db->Execute("SELECT DISTINCT emp FROM sales ORDER BY emp ASC;");
+        ASSERT_TRUE(dist_emp.IsOk()) << dist_emp.Error();
+        // 5 distinct names + 1 deduplicated NULL = 6 rows
+        EXPECT_EQ(dist_emp.Value().rows.size(), 6u);
+
+        auto dist_bad_ord = db->Execute("SELECT DISTINCT dept FROM sales ORDER BY id;");
+        EXPECT_TRUE(dist_bad_ord.IsError());
+
+        // 4. HAVING (aggregate expr, alias, GROUP BY col, global empty-table HAVING)
+        auto hav = db->Execute(
+            "SELECT dept, COUNT(*) AS cnt, SUM(amount) AS total "
+            "FROM sales GROUP BY dept HAVING COUNT(*) >= 2 AND total >= 380 ORDER BY total ASC;");
+        ASSERT_TRUE(hav.IsOk()) << hav.Error();
+        ASSERT_EQ(hav.Value().rows.size(), 2u);
+        EXPECT_EQ(std::get<std::string>(hav.Value().rows[0][0]), "sales"); // 380
+        EXPECT_EQ(std::get<std::string>(hav.Value().rows[1][0]), "eng");   // 500
+
+        auto hav_off = db->Execute(
+            "SELECT dept, SUM(amount) AS total FROM sales GROUP BY dept ORDER BY total DESC LIMIT 1 OFFSET 1;");
+        ASSERT_TRUE(hav_off.IsOk()) << hav_off.Error();
+        ASSERT_EQ(hav_off.Value().rows.size(), 1u);
+        EXPECT_EQ(std::get<std::string>(hav_off.Value().rows[0][0]), "sales");
+
+        auto hav_empty = db->Execute("SELECT COUNT(*) FROM sales WHERE id = -999 HAVING COUNT(*) > 0;");
+        ASSERT_TRUE(hav_empty.IsOk()) << hav_empty.Error();
+        EXPECT_TRUE(hav_empty.Value().rows.empty());
+
+        auto bad_where_agg = db->Execute("SELECT id FROM sales WHERE COUNT(*) > 1;");
+        EXPECT_TRUE(bad_where_agg.IsError());
+
+        // 5. Composite Index + prefix & full lookup + uniqueness + LIKE prefix optimization
+        ASSERT_TRUE(db->Execute("CREATE INDEX ix_dept_yr ON sales (dept, yr);").IsOk());
+        ASSERT_TRUE(db->Execute("CREATE UNIQUE INDEX uq_dept_emp ON sales (dept, emp);").IsOk());
+
+        auto dup_comp = db->Execute("INSERT INTO sales VALUES (8, 'eng', 2025, 'alice', 10, NULL);");
+        EXPECT_EQ(dup_comp.Code(), ErrorCode::UniqueViolation);
+
+        // Full composite equality -> IndexPointScan
+        auto exp_full = db->Execute("EXPLAIN SELECT id FROM sales WHERE dept = 'eng' AND yr = 2026;");
+        ASSERT_TRUE(exp_full.IsOk()) << exp_full.Error();
+        std::string full_plan;
+        for (const auto& r : exp_full.Value().rows) full_plan += std::get<std::string>(r[0]) + "\n";
+        EXPECT_NE(full_plan.find("IndexPointScan"), std::string::npos) << full_plan;
+        EXPECT_NE(full_plan.find("ix_dept_yr"), std::string::npos) << full_plan;
+
+        auto comp_full = db->Execute("SELECT id FROM sales WHERE dept = 'eng' AND yr = 2026 ORDER BY id ASC;");
+        ASSERT_TRUE(comp_full.IsOk()) << comp_full.Error();
+        ASSERT_EQ(comp_full.Value().rows.size(), 2u);
+        EXPECT_EQ(std::get<int32_t>(comp_full.Value().rows[0][0]), 3);
+        EXPECT_EQ(std::get<int32_t>(comp_full.Value().rows[1][0]), 4);
+
+        // Leading prefix + range on second column -> IndexRangeScan
+        auto exp_pref = db->Execute("EXPLAIN SELECT id FROM sales WHERE dept = 'eng' AND yr >= 2025;");
+        ASSERT_TRUE(exp_pref.IsOk()) << exp_pref.Error();
+        std::string pref_plan;
+        for (const auto& r : exp_pref.Value().rows) pref_plan += std::get<std::string>(r[0]) + "\n";
+        EXPECT_NE(pref_plan.find("IndexRangeScan"), std::string::npos) << pref_plan;
+
+        // LIKE prefix optimization on leading CHAR column + UTF-8 '_' + CLOB LIKE
+        auto exp_like = db->Execute("EXPLAIN SELECT id FROM sales WHERE dept LIKE 'en%';");
+        ASSERT_TRUE(exp_like.IsOk()) << exp_like.Error();
+        std::string like_plan;
+        for (const auto& r : exp_like.Value().rows) like_plan += std::get<std::string>(r[0]) + "\n";
+        EXPECT_NE(like_plan.find("IndexRangeScan"), std::string::npos) << like_plan;
+
+        auto like_pre = db->Execute("SELECT id FROM sales WHERE dept LIKE 'sa%';");
+        ASSERT_TRUE(like_pre.IsOk()) << like_pre.Error();
+        EXPECT_EQ(like_pre.Value().rows.size(), 2u);
+
+        auto like_clob = db->Execute("SELECT id FROM sales WHERE note LIKE '%국어테_트';");
+        ASSERT_TRUE(like_clob.IsOk()) << like_clob.Error();
+        ASSERT_EQ(like_clob.Value().rows.size(), 1u);
+        EXPECT_EQ(std::get<int32_t>(like_clob.Value().rows[0][0]), 3);
+
+        auto like_neg = db->Execute("SELECT id FROM sales WHERE dept NOT LIKE 'en%' ORDER BY id ASC;");
+        ASSERT_TRUE(like_neg.IsOk()) << like_neg.Error();
+        EXPECT_EQ(like_neg.Value().rows.size(), 3u);
+
+        auto like_bad_col = db->Execute("SELECT id FROM sales WHERE id LIKE '1%';");
+        EXPECT_EQ(like_bad_col.Code(), ErrorCode::TypeMismatch);
+
+        // Oversized composite key (>256B) rejected cleanly
+        ASSERT_TRUE(db->Execute("CREATE TABLE wide_c (a CHAR(150), b CHAR(150));").IsOk());
+        auto wide_idx = db->Execute("CREATE INDEX ix_wide ON wide_c (a, b);");
+        EXPECT_EQ(wide_idx.Code(), ErrorCode::InvalidArgument);
+
+        // 6. CHECKPOINT SQL
+        auto cp = db->Execute("CHECKPOINT;");
+        ASSERT_TRUE(cp.IsOk()) << cp.Error();
+        EXPECT_EQ(cp.Value().affected_rows, 0u);
+        EXPECT_EQ(cp.Value().message, "Checkpoint completed");
+    }
+
+    // Reopen and verify composite index metadata + queries persist cleanly across reload
+    auto db2 = Database::Open(tmp.Path()).Value();
+    auto comp_reload = db2->Execute("SELECT id FROM sales WHERE dept = 'eng' AND yr = 2025 ORDER BY id ASC;");
+    ASSERT_TRUE(comp_reload.IsOk()) << comp_reload.Error();
+    ASSERT_EQ(comp_reload.Value().rows.size(), 2u);
+    EXPECT_EQ(std::get<int32_t>(comp_reload.Value().rows[0][0]), 1);
+    EXPECT_EQ(std::get<int32_t>(comp_reload.Value().rows[1][0]), 2);
+
+    // Delete + VACUUM must maintain composite index cleanly
+    ASSERT_TRUE(db2->Execute("DELETE FROM sales WHERE id = 1;").IsOk());
+    ASSERT_TRUE(db2->Execute("VACUUM;").IsOk());
+    auto comp_after_vac = db2->Execute("SELECT id FROM sales WHERE dept = 'eng' AND yr = 2025;");
+    ASSERT_TRUE(comp_after_vac.IsOk()) << comp_after_vac.Error();
+    ASSERT_EQ(comp_after_vac.Value().rows.size(), 1u);
+    EXPECT_EQ(std::get<int32_t>(comp_after_vac.Value().rows[0][0]), 2);
+}
+
+TEST(CanonPhase3ConcurrencyAndPlannerTest, ReadParallelismMixedStressStatsInljPrefetchAndExclusiveLock) {
+    TempDb tmp("phase3");
+    {
+        DbConfig cfg;
+        cfg.buffer_pool_pages = 32; // Small 256 KB pool to test evictions & prefetch
+        cfg.sync_wal_on_commit = false;
+        cfg.enable_prefetch = true;
+        auto db = Database::Open(tmp.Path(), cfg).Value();
+
+        ASSERT_TRUE(db->Execute("CREATE TABLE dim (id INT32 PRIMARY KEY, tag CHAR(16) NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("CREATE TABLE big (id INT32 PRIMARY KEY, dim_id INT32 NOT NULL, pad CHAR(200) NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("CREATE INDEX ix_big_dim ON big (dim_id);").IsOk());
+
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int32_t i = 1; i <= 15; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO dim VALUES (?, ?);", {Value{i}, Value{"tag-" + std::to_string(i)}}).IsOk());
+        }
+        for (int32_t i = 1; i <= 1500; ++i) {
+            const int32_t did = (i % 15) + 1;
+            ASSERT_TRUE(db->Execute("INSERT INTO big VALUES (?, ?, ?);",
+                                    {Value{i}, Value{did}, Value{std::string(180, 'p')}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        // 3-3: VACUUM collects row/NDV stats; EXPLAIN reports est_rows & picks IndexNestedLoopJoin (3-2)
+        ASSERT_TRUE(db->Execute("VACUUM;").IsOk());
+
+        auto exp_join = db->Execute(
+            "EXPLAIN SELECT d.id, b.id FROM dim d INNER JOIN big b ON d.id = b.dim_id;");
+        ASSERT_TRUE(exp_join.IsOk()) << exp_join.Error();
+        std::string plan_txt;
+        for (const auto& r : exp_join.Value().rows) plan_txt += std::get<std::string>(r[0]) + "\n";
+        EXPECT_NE(plan_txt.find("IndexNestedLoopJoin"), std::string::npos) << plan_txt;
+        EXPECT_NE(plan_txt.find("est_rows="), std::string::npos) << plan_txt;
+
+        auto inlj_res = db->Execute(
+            "SELECT COUNT(*), MIN(b.id), MAX(b.id) FROM dim d INNER JOIN big b ON d.id = b.dim_id;");
+        ASSERT_TRUE(inlj_res.IsOk()) << inlj_res.Error();
+        EXPECT_EQ(std::get<int64_t>(inlj_res.Value().rows[0][0]), 1500);
+        EXPECT_EQ(std::get<int32_t>(inlj_res.Value().rows[0][1]), 1);
+        EXPECT_EQ(std::get<int32_t>(inlj_res.Value().rows[0][2]), 1500);
+
+        // Reversed join order also picks INLJ with dim as outer and big as inner
+        auto exp_rev = db->Execute(
+            "EXPLAIN SELECT b.id, d.tag FROM big b INNER JOIN dim d ON b.dim_id = d.id;");
+        ASSERT_TRUE(exp_rev.IsOk()) << exp_rev.Error();
+        std::string rev_txt;
+        for (const auto& r : exp_rev.Value().rows) rev_txt += std::get<std::string>(r[0]) + "\n";
+        EXPECT_NE(rev_txt.find("IndexNestedLoopJoin"), std::string::npos) << rev_txt;
+
+        // 3-4: Range scan over larger-than-pool dataset (1500 * ~240B > 32 * 8KB pool) returns exact ordered rows
+        auto rng = db->Execute("SELECT id FROM big WHERE id BETWEEN 400 AND 899;");
+        ASSERT_TRUE(rng.IsOk()) << rng.Error();
+        ASSERT_EQ(rng.Value().rows.size(), 500u);
+        EXPECT_EQ(std::get<int32_t>(rng.Value().rows.front()[0]), 400);
+        EXPECT_EQ(std::get<int32_t>(rng.Value().rows.back()[0]), 899);
+
+        // 3-1: Mixed parallel readers + concurrent writers preserve Snapshot Isolation
+        std::atomic<int> read_errors{0};
+        std::atomic<int> write_errors{0};
+        std::atomic<bool> stop_flag{false};
+
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 8; ++t) {
+            readers.emplace_back([&, t]() {
+                for (int i = 0; i < 60 && !stop_flag.load(); ++i) {
+                    const int32_t target = ((t * 60 + i) % 1500) + 1;
+                    auto qr = db->Execute("SELECT id, dim_id FROM big WHERE id = ?;", {Value{target}});
+                    if (qr.IsError() || qr.Value().rows.size() != 1u ||
+                        std::get<int32_t>(qr.Value().rows[0][0]) != target) {
+                        ++read_errors;
+                    }
+                    if (i % 15 == 0) {
+                        auto ar = db->Execute("SELECT COUNT(*) FROM dim;");
+                        if (ar.IsError() || std::get<int64_t>(ar.Value().rows[0][0]) < 15) {
+                            ++read_errors;
+                        }
+                    }
+                }
+            });
+        }
+        std::thread writer([&]() {
+            for (int32_t w = 1501; w <= 1525; ++w) {
+                if (db->Execute("INSERT INTO big VALUES (?, 1, 'live-writer');", {Value{w}}).IsError()) {
+                    ++write_errors;
+                }
+            }
+        });
+        writer.join();
+        for (auto& r : readers) r.join();
+        EXPECT_EQ(read_errors.load(), 0);
+        EXPECT_EQ(write_errors.load(), 0);
+
+        // 3-5: Second write-mode open on the same DB file must fail cleanly (OS lock / flock)
+        auto second_open = Database::Open(tmp.Path(), cfg);
+        EXPECT_TRUE(second_open.IsError());
+        EXPECT_EQ(second_open.Code(), ErrorCode::IoError);
+
+        db->Close();
+    }
+}
+
+TEST(CanonByteReportRegressionTest, PostRecoveryVacuumChainInteriorWalBitFlipAndLobRefFlags) {
+    // 1. Finding A & C: crash after committed LOB update -> reopen -> VACUUM -> chain & free-list stay intact
+    {
+        TempDb tmp("vac_chain_reg");
+        {
+            auto db = Database::Open(tmp.Path()).Value();
+            ASSERT_TRUE(db->Execute(
+                "CREATE TABLE allt (id INT32 PRIMARY KEY, big INT64 NOT NULL, nm CHAR(32) UNIQUE, doc CLOB, bin BLOB);").IsOk());
+            ASSERT_TRUE(db->Execute("CREATE INDEX idx_allt_big ON allt (big);").IsOk());
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int32_t i = 1; i <= 120; ++i) {
+                std::string nm = "row_" + std::to_string(i);
+                Value doc = (i % 4 == 0) ? Value{ClobData{std::string(9000, 'a' + (i % 20))}} : Value{};
+                Value bin = (i % 5 == 0) ? Value{BlobData{std::vector<uint8_t>(9500, static_cast<uint8_t>(i))}} : Value{};
+                ASSERT_TRUE(db->Execute("INSERT INTO allt VALUES (?, ?, ?, ?, ?);",
+                                        {Value{i}, Value{int64_t(i * 10)}, Value{nm}, doc, bin}).IsOk());
+            }
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+            ASSERT_TRUE(db->Execute("DELETE FROM allt WHERE id BETWEEN 10 AND 25;").IsOk());
+            db->Close();
+        }
+
+        // Simulate abrupt crash immediately after committed UPDATE (copy WAL aside before Close overwrites it)
+        std::filesystem::path saved_wal = tmp.WalPath();
+        saved_wal += ".crash_snap";
+        std::filesystem::path saved_db = tmp.Path();
+        saved_db += ".crash_snap";
+        {
+            DbConfig cfg;
+            cfg.sync_wal_on_commit = true;
+            auto db = Database::Open(tmp.Path(), cfg).Value();
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            ASSERT_TRUE(db->Execute("UPDATE allt SET big = -2 WHERE id BETWEEN 30 AND 50;").IsOk());
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+            std::filesystem::copy_file(tmp.Path(), saved_db, std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(tmp.WalPath(), saved_wal, std::filesystem::copy_options::overwrite_existing);
+            db->Close();
+        }
+        std::filesystem::copy_file(saved_db, tmp.Path(), std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(saved_wal, tmp.WalPath(), std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::remove(saved_db);
+        std::filesystem::remove(saved_wal);
+
+        auto db2 = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db2->Execute("VACUUM;").IsOk());
+
+        auto seq_r = db2->Execute("SELECT COUNT(*) FROM allt;").Value();
+        auto idx_r = db2->Execute("SELECT COUNT(*) FROM allt WHERE id BETWEEN 1 AND 1000;").Value();
+        EXPECT_EQ(std::get<int64_t>(seq_r.rows[0][0]), 104);
+        EXPECT_EQ(std::get<int64_t>(idx_r.rows[0][0]), 104);
+
+        // Verify zero orphaned TupleData pages and zero Free list mismatch
+        auto pages = DatabaseInspector::InspectPages(*db2).Value();
+        auto schema = DatabaseInspector::InspectSchema(*db2).Value();
+        ASSERT_EQ(schema.tables.size(), 1u);
+        std::set<uint32_t> owned_tuple;
+        uint32_t free_type_cnt = 0;
+        std::unordered_map<uint32_t, InspectedPageSummary> pmap;
+        for (const auto& p : pages) {
+            pmap[p.page_id] = p;
+            if (p.page_type == static_cast<uint8_t>(detail::PageType::TupleData) &&
+                p.table_id == schema.tables[0].schema.table_id) {
+                owned_tuple.insert(p.page_id);
+            }
+            if (p.page_type == static_cast<uint8_t>(detail::PageType::Free)) ++free_type_cnt;
+        }
+        std::set<uint32_t> chain_tuple;
+        uint32_t cur = schema.tables[0].first_page_id;
+        uint32_t tail = kInvalidPageId;
+        while (cur != kInvalidPageId) {
+            ASSERT_TRUE(chain_tuple.insert(cur).second);
+            tail = cur;
+            cur = pmap.at(cur).next_page_id;
+        }
+        EXPECT_EQ(owned_tuple, chain_tuple);
+        EXPECT_EQ(tail, schema.tables[0].last_page_id);
+        db2->Close();
+
+        // Verify Free list chain length == count of PageType::Free pages on disk (Finding A/C)
+        auto dm_chk = detail::DiskManager::Open(tmp.Path()).Value();
+        uint32_t fp = dm_chk.Header().free_page_head;
+        uint32_t free_chain_len = 0;
+        std::vector<uint8_t> fbuf(kPageSize, 0);
+        while (fp != kInvalidPageId) {
+            ++free_chain_len;
+            ASSERT_TRUE(dm_chk.ReadPage(fp, fbuf.data()).IsOk());
+            fp = detail::ReadFreePageNext(fbuf.data());
+        }
+        EXPECT_EQ(free_chain_len, free_type_cnt);
+        dm_chk.Close();
+    }
+
+    // 2. Finding B: 1-bit flip inside interior WAL frame refuses silent commit loss by default
+    {
+        TempDb tmp("wal_bitflip");
+        std::filesystem::path crash_db = tmp.Path();
+        crash_db += ".snap";
+        std::filesystem::path crash_wal = tmp.WalPath();
+        crash_wal += ".snap";
+        {
+            auto db = Database::Open(tmp.Path()).Value();
+            ASSERT_TRUE(db->Execute("CREATE TABLE side (id INT64 PRIMARY KEY, v INT64 NOT NULL);").IsOk());
+            ASSERT_TRUE(db->Execute("INSERT INTO side VALUES (1, 100);").IsOk());
+            db->Close();
+        }
+        {
+            auto db = Database::Open(tmp.Path()).Value();
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            ASSERT_TRUE(db->Execute("INSERT INTO side VALUES (2, 200);").IsOk());
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+            std::filesystem::copy_file(tmp.Path(), crash_db, std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(tmp.WalPath(), crash_wal, std::filesystem::copy_options::overwrite_existing);
+            db->Close();
+        }
+        std::filesystem::copy_file(crash_db, tmp.Path(), std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(crash_wal, tmp.WalPath(), std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::remove(crash_db);
+        std::filesystem::remove(crash_wal);
+
+        // Flip 1 bit inside first WAL frame payload (after 16B file header + 8B frame header + 25B fixed fields)
+        {
+            std::fstream wf(tmp.WalPath(), std::ios::binary | std::ios::in | std::ios::out);
+            ASSERT_TRUE(wf.is_open());
+            wf.seekg(16 + 8 + 10);
+            char b = 0;
+            wf.read(&b, 1);
+            b ^= 0x20;
+            wf.seekp(16 + 8 + 10);
+            wf.write(&b, 1);
+        }
+
+        // Default Database::Open refuses silent commit loss
+        auto r_strict = Database::Open(tmp.Path());
+        ASSERT_TRUE(r_strict.IsError());
+        EXPECT_EQ(r_strict.Code(), ErrorCode::CorruptedData);
+        EXPECT_NE(r_strict.Error().find("WAL corruption"), std::string::npos);
+
+        // Explicit opt-in allows truncation recovery with warning
+        DbConfig opt_cfg;
+        opt_cfg.allow_corrupt_wal_truncation = true;
+        auto r_opt = Database::Open(tmp.Path(), opt_cfg);
+        ASSERT_TRUE(r_opt.IsOk()) << r_opt.Error();
+        auto cnt = r_opt.Value()->Execute("SELECT COUNT(*) FROM side;").Value();
+        EXPECT_EQ(std::get<int64_t>(cnt.rows[0][0]), 1);
+        r_opt.Value()->Close();
+    }
+}
+
+TEST(CanonPhase4FeaturesTest, CompositeIndexMetadataTruncateTableIndexIfExistsAndReadOnlyMode) {
+    TempDb tmp("phase4");
+    {
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE ledger (id INT64 PRIMARY KEY, acct INT32 NOT NULL, sub CHAR(8) NOT NULL, val FLOAT64 NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("CREATE INDEX IF NOT EXISTS idx_ledger_acct_sub ON ledger (acct, sub);").IsOk());
+        // Idempotent IF NOT EXISTS succeeds
+        ASSERT_TRUE(db->Execute("CREATE INDEX IF NOT EXISTS idx_ledger_acct_sub ON ledger (acct, sub);").IsOk());
+        // Duplicate without IF NOT EXISTS fails cleanly
+        auto dup_err = db->Execute("CREATE INDEX idx_ledger_acct_sub ON ledger (acct, sub);");
+        EXPECT_TRUE(dup_err.IsError());
+        EXPECT_EQ(dup_err.Code(), ErrorCode::AlreadyExists);
+
+        ASSERT_TRUE(db->Execute("INSERT INTO ledger VALUES (1, 10, 'alpha', 100.5), (2, 10, 'beta', 200.5);").IsOk());
+
+        // Inspector exposes full composite col_names and col_idxs
+        auto sch = DatabaseInspector::InspectSchema(*db).Value();
+        const InspectedIndexInfo* comp = nullptr;
+        for (const auto& im : sch.indexes) {
+            if (im.name == "idx_ledger_acct_sub") comp = &im;
+        }
+        ASSERT_NE(comp, nullptr);
+        EXPECT_EQ(comp->col_name, "acct, sub");
+        ASSERT_EQ(comp->col_names.size(), 2u);
+        EXPECT_EQ(comp->col_names[0], "acct");
+        EXPECT_EQ(comp->col_names[1], "sub");
+        ASSERT_EQ(comp->col_idxs.size(), 2u);
+
+        auto bt = DatabaseInspector::InspectBTree(*db, "idx_ledger_acct_sub").Value();
+        EXPECT_EQ(bt.col_name, "acct, sub");
+        EXPECT_EQ(bt.col_names.size(), 2u);
+        ASSERT_FALSE(bt.nodes.empty());
+        EXPECT_NE(bt.nodes[0].entries[0].key_display.find("10, alpha"), std::string::npos);
+
+        // TRUNCATE TABLE clears rows and re-initializes empty B+Tree indexes while keeping schema
+        ASSERT_TRUE(db->Execute("TRUNCATE TABLE ledger;").IsOk());
+        auto c0 = db->Execute("SELECT COUNT(*) FROM ledger;").Value();
+        EXPECT_EQ(std::get<int64_t>(c0.rows[0][0]), 0);
+        auto lk0 = db->Execute("SELECT id FROM ledger WHERE acct = 10 AND sub = 'alpha';").Value();
+        EXPECT_EQ(lk0.rows.size(), 0u);
+
+        // Re-inserting after TRUNCATE uses clean empty indexes & pages
+        ASSERT_TRUE(db->Execute("INSERT INTO ledger VALUES (10, 42, 'gamma', 33.3);").IsOk());
+        auto lk1 = db->Execute("SELECT val FROM ledger WHERE acct = 42 AND sub = 'gamma';").Value();
+        ASSERT_EQ(lk1.rows.size(), 1u);
+        EXPECT_DOUBLE_EQ(std::get<double>(lk1.rows[0][0]), 33.3);
+
+        ASSERT_TRUE(db->Execute("DROP INDEX IF EXISTS idx_ledger_acct_sub;").IsOk());
+        ASSERT_TRUE(db->Execute("DROP INDEX IF EXISTS idx_never_existed;").IsOk());
+        db->Close();
+    }
+
+    // Read-only shared multi-reader open: two concurrent readers allowed, all writes rejected
+    DbConfig ro_cfg;
+    ro_cfg.read_only = true;
+    auto ro1 = Database::Open(tmp.Path(), ro_cfg);
+    ASSERT_TRUE(ro1.IsOk()) << ro1.Error();
+    auto ro2 = Database::Open(tmp.Path(), ro_cfg);
+    ASSERT_TRUE(ro2.IsOk()) << ro2.Error();
+
+    auto q1 = ro1.Value()->Execute("SELECT id, acct, sub FROM ledger WHERE id = 10;");
+    ASSERT_TRUE(q1.IsOk()) << q1.Error();
+    ASSERT_EQ(q1.Value().rows.size(), 1u);
+    auto q2 = ro2.Value()->Execute("SELECT COUNT(*) FROM ledger;");
+    ASSERT_TRUE(q2.IsOk()) << q2.Error();
+    EXPECT_EQ(std::get<int64_t>(q2.Value().rows[0][0]), 1);
+
+    EXPECT_TRUE(ro1.Value()->Execute("INSERT INTO ledger VALUES (99, 1, 'fail', 1.0);").IsError());
+    EXPECT_TRUE(ro1.Value()->Execute("VACUUM;").IsError());
+    EXPECT_TRUE(ro1.Value()->BeginTransaction().IsError());
+    EXPECT_TRUE(ro1.Value()->Checkpoint().IsError());
+
+    ro2.Value()->Close();
+    ro1.Value()->Close();
 }

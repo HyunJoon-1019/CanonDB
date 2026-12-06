@@ -1,0 +1,1295 @@
+#!/usr/bin/env python3
+"""Independent binary verifier for CanonDB .cdb and .cdb.wal files.
+
+Written strictly from docs/SPECIFICATION.md without consulting C++ struct
+definitions, to verify that the specification completely and accurately
+describes the on-disk format emitted by CanonDB.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+PAGE_SIZE = 8192
+INVALID_PAGE_ID = 0xFFFFFFFF
+INVALID_TXN_ID = 0
+
+PAGE_TYPES = {
+    0: "Invalid",
+    1: "FileHeader",
+    2: "Catalog",
+    3: "TupleData",
+    4: "BTreeInternal",
+    5: "BTreeLeaf",
+    6: "Free",
+    7: "LobData",
+}
+
+COL_TYPES = {
+    1: "INT32",
+    2: "INT64",
+    3: "UINT64",
+    4: "FLOAT64",
+    5: "BOOL",
+    6: "TIMESTAMP",
+    7: "UUID",
+    8: "CHAR",
+    9: "CLOB",
+    10: "BLOB",
+}
+
+WAL_TYPES = {
+    1: "BeginTxn",
+    2: "CommitTxn",
+    3: "AbortTxn",
+    4: "PageDelta",
+    5: "Checkpoint",
+    6: "PageInit",
+    7: "FreePage",
+}
+
+LOB_CHUNK_CAPACITY = 8172
+CATALOG_CHUNK_CAPACITY = 8172
+
+
+def crc32_ieee(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def u16_le(buf: bytes, off: int) -> int:
+    return struct.unpack_from("<H", buf, off)[0]
+
+
+def u32_le(buf: bytes, off: int) -> int:
+    return struct.unpack_from("<I", buf, off)[0]
+
+
+def u64_le(buf: bytes, off: int) -> int:
+    return struct.unpack_from("<Q", buf, off)[0]
+
+
+def storage_bytes_for_col(col_type: int, char_len: int) -> int:
+    fixed = {
+        1: 4,
+        2: 8,
+        3: 8,
+        4: 8,
+        5: 1,
+        6: 8,
+        7: 16,
+        9: 20,
+        10: 20,
+    }
+    if col_type in fixed:
+        return fixed[col_type]
+    if col_type == 8:
+        return 2 + char_len
+    raise ValueError(f"Unknown ColumnType code {col_type}")
+
+
+@dataclass
+class ColumnDef:
+    name: str
+    col_type: int
+    flags: int
+    char_len: int
+    storage_bytes: int
+    byte_offset: int
+
+    @property
+    def type_name(self) -> str:
+        name = COL_TYPES.get(self.col_type, f"UNKNOWN({self.col_type})")
+        return f"CHAR({self.char_len})" if self.col_type == 8 else name
+
+    @property
+    def not_null(self) -> bool:
+        return bool(self.flags & 0x01)
+
+    @property
+    def primary_key(self) -> bool:
+        return bool(self.flags & 0x02)
+
+    @property
+    def unique(self) -> bool:
+        return bool(self.flags & 0x04)
+
+
+@dataclass
+class TableSchema:
+    table_id: int
+    first_page_id: int
+    last_page_id: int
+    name: str
+    columns: List[ColumnDef]
+    null_bitmap_bytes: int
+    payload_bytes: int
+    row_stride: int
+
+
+@dataclass
+class IndexSchema:
+    index_id: int
+    table_id: int
+    col_idx: int
+    key_type: int
+    is_unique: bool
+    key_bytes: int
+    root_page_id: int
+    name: str
+    col_idxs: List[int]
+    key_parts: List[Tuple[int, int]]
+
+
+@dataclass
+class FileHeader:
+    magic: str
+    version: int
+    page_size: int
+    page_count: int
+    catalog_page_id: int
+    next_table_id: int
+    next_index_id: int
+    free_page_head: int
+    next_txn_id: int
+    checkpoint_lsn: int
+    crc32: int
+    crc_valid: bool
+
+
+def parse_file_header(page0: bytes, warnings: List[str]) -> FileHeader:
+    magic_bytes = page0[0:4]
+    if magic_bytes != b"CNDB":
+        raise ValueError(f"Invalid .cdb magic: {magic_bytes!r}")
+    version = u32_le(page0, 4)
+    page_size = u32_le(page0, 8)
+    if page_size != PAGE_SIZE:
+        raise ValueError(f"Unexpected page_size={page_size}, expected {PAGE_SIZE}")
+    page_count = u32_le(page0, 12)
+    catalog_page_id = u32_le(page0, 16)
+    next_table_id = u32_le(page0, 20)
+    next_index_id = u32_le(page0, 24)
+    free_page_head = u32_le(page0, 28)
+    next_txn_id = u64_le(page0, 32)
+    checkpoint_lsn = u64_le(page0, 40)
+    crc32_val = u32_le(page0, 48)
+    struct_pad = page0[52:56]
+    if struct_pad != b"\x00\x00\x00\x00":
+        warnings.append(f"Page 0 +52..55 struct padding non-zero: {struct_pad.hex()}")
+
+    buf = bytearray(page0[:56])
+    buf[48:52] = b"\x00\x00\x00\x00"
+    computed_crc = crc32_ieee(bytes(buf))
+    crc_valid = (computed_crc == crc32_val)
+    if not crc_valid:
+        raise ValueError(
+            f"FileHeader CRC mismatch: stored=0x{crc32_val:08x}, computed=0x{computed_crc:08x}"
+        )
+
+    return FileHeader(
+        magic="CNDB",
+        version=version,
+        page_size=page_size,
+        page_count=page_count,
+        catalog_page_id=catalog_page_id,
+        next_table_id=next_table_id,
+        next_index_id=next_index_id,
+        free_page_head=free_page_head,
+        next_txn_id=next_txn_id,
+        checkpoint_lsn=checkpoint_lsn,
+        crc32=crc32_val,
+        crc_valid=crc_valid,
+    )
+
+
+def read_len2_str(blob: bytes, off: int) -> Tuple[str, int]:
+    ln = u16_le(blob, off)
+    off += 2
+    s = blob[off : off + ln].decode("utf-8")
+    return s, off + ln
+
+
+def parse_catalog(
+    raw: bytes, hdr: FileHeader, used_pages: Dict[int, str]
+) -> Tuple[int, int, List[TableSchema], List[IndexSchema], List[int]]:
+    cat_pages: List[int] = []
+    if hdr.catalog_page_id == INVALID_PAGE_ID:
+        return 1, 1, [], [], cat_pages
+
+    chunks: List[bytes] = []
+    expected_total: Optional[int] = None
+    cur = hdr.catalog_page_id
+    visited: Set[int] = set()
+    while cur != INVALID_PAGE_ID:
+        if cur in visited:
+            raise ValueError(f"Cycle detected in Catalog page chain at page {cur}")
+        if cur >= hdr.page_count:
+            raise ValueError(f"Catalog page {cur} out of range (page_count={hdr.page_count})")
+        visited.add(cur)
+        cat_pages.append(cur)
+        if cur in used_pages:
+            raise ValueError(f"Page {cur} double-claimed as Catalog and {used_pages[cur]}")
+        used_pages[cur] = "Catalog"
+
+        p = raw[cur * PAGE_SIZE : (cur + 1) * PAGE_SIZE]
+        ptype = p[0]
+        if ptype != 2:
+            raise ValueError(f"Catalog page {cur} has page_type={ptype}, expected 2")
+        next_pg = u32_le(p, 4)
+        chunk_bytes = u32_le(p, 8)
+        total_bytes = u32_le(p, 12)
+        stored_crc = u32_le(p, 16)
+        if chunk_bytes > CATALOG_CHUNK_CAPACITY:
+            raise ValueError(f"Catalog page {cur} chunk_bytes={chunk_bytes} > {CATALOG_CHUNK_CAPACITY}")
+        payload = p[20 : 20 + chunk_bytes]
+        calc_crc = crc32_ieee(payload)
+        if calc_crc != stored_crc:
+            raise ValueError(
+                f"Catalog page {cur} CRC mismatch: stored=0x{stored_crc:08x}, computed=0x{calc_crc:08x}"
+            )
+        if expected_total is None:
+            expected_total = total_bytes
+        elif expected_total != total_bytes:
+            raise ValueError(f"Catalog page {cur} total_bytes={total_bytes} != {expected_total}")
+        chunks.append(payload)
+        cur = next_pg
+
+    blob = b"".join(chunks)
+    if expected_total is not None and len(blob) != expected_total:
+        raise ValueError(f"Catalog total_bytes={expected_total}, actual assembled={len(blob)}")
+
+    off = 0
+    cat_next_table_id = u32_le(blob, off); off += 4
+    cat_next_index_id = u32_le(blob, off); off += 4
+    table_count = u32_le(blob, off); off += 4
+
+    tables: List[TableSchema] = []
+    for _ in range(table_count):
+        table_id = u32_le(blob, off); off += 4
+        first_page_id = u32_le(blob, off); off += 4
+        last_page_id = u32_le(blob, off); off += 4
+        tname, off = read_len2_str(blob, off)
+        col_count = u16_le(blob, off); off += 2
+
+        null_bitmap_bytes = (col_count + 7) // 8
+        cols: List[ColumnDef] = []
+        payload_off = 0
+        payload_bytes = 0
+        for _c in range(col_count):
+            cname, off = read_len2_str(blob, off)
+            ctype = blob[off]; off += 1
+            cflags = blob[off]; off += 1
+            char_len = u16_le(blob, off); off += 2
+            sbytes = storage_bytes_for_col(ctype, char_len)
+            cols.append(
+                ColumnDef(
+                    name=cname,
+                    col_type=ctype,
+                    flags=cflags,
+                    char_len=char_len,
+                    storage_bytes=sbytes,
+                    byte_offset=payload_off,
+                )
+            )
+            payload_off += sbytes
+            payload_bytes += sbytes
+
+        row_stride = 24 + null_bitmap_bytes + payload_bytes
+        tables.append(
+            TableSchema(
+                table_id=table_id,
+                first_page_id=first_page_id,
+                last_page_id=last_page_id,
+                name=tname,
+                columns=cols,
+                null_bitmap_bytes=null_bitmap_bytes,
+                payload_bytes=payload_bytes,
+                row_stride=row_stride,
+            )
+        )
+
+    tables_by_id = {t.table_id: t for t in tables}
+    index_count = u32_le(blob, off); off += 4
+    indexes: List[IndexSchema] = []
+    for _ in range(index_count):
+        index_id = u32_le(blob, off); off += 4
+        table_id = u32_le(blob, off); off += 4
+        col_idx = u16_le(blob, off); off += 2
+        key_type = blob[off]; off += 1
+        is_unique = bool(blob[off]); off += 1
+        key_bytes = u16_le(blob, off); off += 2
+        root_page_id = u32_le(blob, off); off += 4
+        iname, off = read_len2_str(blob, off)
+        tbl = tables_by_id.get(table_id)
+        if tbl and col_idx < len(tbl.columns):
+            kparts = [(tbl.columns[col_idx].col_type, tbl.columns[col_idx].storage_bytes)]
+        else:
+            kparts = [(key_type, key_bytes)]
+        indexes.append(
+            IndexSchema(
+                index_id=index_id,
+                table_id=table_id,
+                col_idx=col_idx,
+                key_type=key_type,
+                is_unique=is_unique,
+                key_bytes=key_bytes,
+                root_page_id=root_page_id,
+                name=iname,
+                col_idxs=[col_idx],
+                key_parts=kparts,
+            )
+        )
+
+    # Optional composite-index column lists ("CMPX" = 0x434D5058 LE)
+    if off + 8 <= len(blob) and u32_le(blob, off) == 0x434D5058:
+        off += 4
+        comp_cnt = u32_le(blob, off); off += 4
+        idx_by_id = {im.index_id: im for im in indexes}
+        for _ in range(comp_cnt):
+            iid = u32_le(blob, off); off += 4
+            ncols = u16_le(blob, off); off += 2
+            cidxs = []
+            for _j in range(ncols):
+                cidxs.append(u16_le(blob, off)); off += 2
+            im = idx_by_id.get(iid)
+            if im is not None:
+                im.col_idxs = cidxs
+                tbl = tables_by_id.get(im.table_id)
+                if tbl:
+                    im.key_parts = [(tbl.columns[c].col_type, tbl.columns[c].storage_bytes) for c in cidxs]
+
+    if off != len(blob):
+        raise ValueError(f"Catalog blob trailing unconsumed bytes: parsed={off}, total={len(blob)}")
+
+    return cat_next_table_id, cat_next_index_id, tables, indexes, cat_pages
+
+
+def read_lob_chain(
+    raw: bytes,
+    page_count: int,
+    first_page_id: int,
+    byte_length: int,
+    expected_crc: int,
+    expected_kind: int,
+    used_pages: Dict[int, str],
+    owner_desc: str,
+) -> bytes:
+    if byte_length == 0:
+        if first_page_id != INVALID_PAGE_ID:
+            raise ValueError(f"{owner_desc}: empty LOB has first_page_id={first_page_id}, expected INVALID")
+        return b""
+    if first_page_id == INVALID_PAGE_ID:
+        raise ValueError(f"{owner_desc}: non-empty LOB ({byte_length}B) has INVALID first_page_id")
+
+    chunks: List[bytes] = []
+    cur = first_page_id
+    visited: Set[int] = set()
+    while cur != INVALID_PAGE_ID:
+        if cur in visited:
+            raise ValueError(f"{owner_desc}: cycle detected in LobData chain at page {cur}")
+        if cur >= page_count:
+            raise ValueError(f"{owner_desc}: LobData page {cur} >= page_count {page_count}")
+        visited.add(cur)
+        if cur in used_pages and not used_pages[cur].startswith("LobData("):
+            raise ValueError(f"Page {cur} double-claimed as {used_pages[cur]} and LobData({owner_desc})")
+        used_pages[cur] = f"LobData({owner_desc})"
+
+        p = raw[cur * PAGE_SIZE : (cur + 1) * PAGE_SIZE]
+        ptype = p[0]
+        if ptype != 7:
+            raise ValueError(f"LobData page {cur} has page_type={ptype}, expected 7")
+        lob_kind = p[1]
+        if lob_kind != expected_kind:
+            raise ValueError(f"LobData page {cur} has lob_kind={lob_kind}, expected {expected_kind}")
+        next_pg = u32_le(p, 4)
+        chunk_bytes = u32_le(p, 8)
+        chunk_crc = u32_le(p, 12)
+        if chunk_bytes == 0 or chunk_bytes > LOB_CHUNK_CAPACITY:
+            raise ValueError(f"LobData page {cur} invalid chunk_bytes={chunk_bytes}")
+        chunk = p[20 : 20 + chunk_bytes]
+        calc_chunk_crc = crc32_ieee(chunk)
+        if calc_chunk_crc != chunk_crc:
+            raise ValueError(
+                f"LobData page {cur} chunk CRC mismatch: stored=0x{chunk_crc:08x}, calc=0x{calc_chunk_crc:08x}"
+            )
+        chunks.append(chunk)
+        cur = next_pg
+
+    full = b"".join(chunks)
+    if len(full) != byte_length:
+        raise ValueError(f"{owner_desc}: LOB byte_length mismatch spec={byte_length}, actual={len(full)}")
+    calc_full_crc = crc32_ieee(full)
+    if calc_full_crc != expected_crc:
+        raise ValueError(
+            f"{owner_desc}: full LOB CRC mismatch stored=0x{expected_crc:08x}, calc=0x{calc_full_crc:08x}"
+        )
+    if expected_kind == 9:
+        full.decode("utf-8")
+    return full
+
+
+def decode_scalar_bytes(col_type: int, b: bytes, char_len: int = 0) -> Any:
+    if col_type == 1:
+        return struct.unpack("<i", b)[0]
+    if col_type == 2:
+        return struct.unpack("<q", b)[0]
+    if col_type == 3:
+        return struct.unpack("<Q", b)[0]
+    if col_type == 4:
+        return struct.unpack("<d", b)[0]
+    if col_type == 5:
+        if b[0] not in (0, 1):
+            raise ValueError(f"Invalid BOOL byte 0x{b[0]:02x}")
+        return bool(b[0])
+    if col_type == 6:
+        return struct.unpack("<q", b)[0]
+    if col_type == 7:
+        hx = b.hex()
+        return f"{hx[0:8]}-{hx[8:12]}-{hx[12:16]}-{hx[16:20]}-{hx[20:32]}"
+    if col_type == 8:
+        ln = u16_le(b, 0)
+        if char_len and ln > char_len:
+            raise ValueError(f"CHAR({char_len}) prefix len={ln} exceeds limit")
+        return b[2 : 2 + ln].decode("utf-8")
+    raise ValueError(f"Unsupported scalar col_type={col_type}")
+
+
+def decode_column_value(
+    col: ColumnDef,
+    payload_bytes: bytes,
+    raw: bytes,
+    page_count: int,
+    used_pages: Dict[int, str],
+    owner_desc: str,
+) -> Any:
+    b = payload_bytes[col.byte_offset : col.byte_offset + col.storage_bytes]
+    if col.col_type == 6:
+        return {"timestamp_epoch_us": decode_scalar_bytes(6, b)}
+    if col.col_type in (1, 2, 3, 4, 5, 7, 8):
+        return decode_scalar_bytes(col.col_type, b, col.char_len)
+    if col.col_type in (9, 10):
+        first_pg = u32_le(b, 0)
+        byte_len = u64_le(b, 4)
+        crc_val = u32_le(b, 12)
+        lob_flags = u32_le(b, 16)
+        if (lob_flags & 1) != 0 and first_pg == INVALID_PAGE_ID:
+            return {"lob": "CLOB" if col.col_type == 9 else "BLOB", "reclaimed": True, "bytes": byte_len, "crc32": crc_val}
+        data = read_lob_chain(
+            raw, page_count, first_pg, byte_len, crc_val, col.col_type, used_pages, f"{owner_desc}.{col.name}"
+        )
+        if col.col_type == 9:
+            return {"lob": "CLOB", "bytes": byte_len, "crc32": crc_val, "text": data.decode("utf-8")}
+        return {"lob": "BLOB", "bytes": byte_len, "crc32": crc_val, "hex_prefix": data[:16].hex()}
+    raise ValueError(f"Unsupported col_type={col.col_type}")
+
+
+def parse_tables_data(
+    raw: bytes,
+    hdr: FileHeader,
+    tables: List[TableSchema],
+    used_pages: Dict[int, str],
+    warnings: List[str],
+    page_summaries: Dict[int, Dict[str, Any]],
+) -> Dict[str, Any]:
+    results: Dict[str, Any] = {}
+    for tbl in tables:
+        pages_visited: List[int] = []
+        tuples: List[Dict[str, Any]] = []
+        cur = tbl.first_page_id
+        prev_expected = INVALID_PAGE_ID
+        visited_set: Set[int] = set()
+        while cur != INVALID_PAGE_ID:
+            if cur in visited_set:
+                raise ValueError(f"Table {tbl.name}: cycle in TupleData chain at page {cur}")
+            if cur >= hdr.page_count:
+                raise ValueError(f"Table {tbl.name}: page {cur} >= page_count {hdr.page_count}")
+            visited_set.add(cur)
+            pages_visited.append(cur)
+            if cur in used_pages:
+                raise ValueError(f"Page {cur} double-claimed as {used_pages[cur]} and TupleData({tbl.name})")
+            used_pages[cur] = f"TupleData({tbl.name})"
+
+            p = raw[cur * PAGE_SIZE : (cur + 1) * PAGE_SIZE]
+            ptype = p[0]
+            if ptype != 3:
+                raise ValueError(f"Table {tbl.name} page {cur} has page_type={ptype}, expected 3")
+            owner_tid = u32_le(p, 4)
+            if owner_tid != tbl.table_id:
+                raise ValueError(f"TupleData page {cur} table_id={owner_tid} != {tbl.table_id}")
+            self_pg = u32_le(p, 16)
+            if self_pg != cur:
+                raise ValueError(f"TupleData page {cur} self page_id={self_pg} != {cur}")
+            next_pg = u32_le(p, 20)
+            prev_pg = u32_le(p, 24)
+            if prev_pg != prev_expected:
+                warnings.append(
+                    f"Table {tbl.name} page {cur} prev_page_id={prev_pg} != expected {prev_expected}"
+                )
+            row_stride = u16_le(p, 28)
+            capacity = u16_le(p, 30)
+            alive_count = u16_le(p, 32)
+            bitmap_bytes = u16_le(p, 34)
+            if row_stride != tbl.row_stride:
+                raise ValueError(
+                    f"TupleData page {cur} row_stride={row_stride} != schema row_stride={tbl.row_stride}"
+                )
+            expected_bmap = (capacity + 7) // 8
+            if bitmap_bytes != expected_bmap:
+                raise ValueError(
+                    f"TupleData page {cur} bitmap_bytes={bitmap_bytes} != ceil({capacity}/8)={expected_bmap}"
+                )
+            if bitmap_bytes + capacity * row_stride > 8152:
+                raise ValueError(f"TupleData page {cur} exceeds 8152 payload capacity")
+
+            page_summaries[cur] = {
+                "page_id": cur,
+                "page_type": 3,
+                "table_id": tbl.table_id,
+                "next_page_id": None if next_pg == INVALID_PAGE_ID else next_pg,
+                "prev_page_id": None if prev_pg == INVALID_PAGE_ID else prev_pg,
+                "row_stride": row_stride,
+                "capacity": capacity,
+                "alive_count": alive_count,
+            }
+
+            occ_indices = []
+            for s in range(capacity):
+                if p[40 + (s >> 3)] & (1 << (s & 7)):
+                    occ_indices.append(s)
+            if len(occ_indices) != alive_count:
+                raise ValueError(
+                    f"TupleData page {cur} alive_count={alive_count} != occupied bitmap bits={len(occ_indices)}"
+                )
+
+            for s in occ_indices:
+                soff = 40 + bitmap_bytes + s * row_stride
+                slot = p[soff : soff + row_stride]
+                xmin = u64_le(slot, 0)
+                xmax = u64_le(slot, 8)
+                mvcc_prev_pg = u32_le(slot, 16)
+                mvcc_prev_slot = u16_le(slot, 20)
+                null_bmap = slot[24 : 24 + tbl.null_bitmap_bytes]
+                row_payload = slot[24 + tbl.null_bitmap_bytes :]
+                vals: Dict[str, Any] = {}
+                for ci, col in enumerate(tbl.columns):
+                    is_null = bool(null_bmap[ci >> 3] & (1 << (ci & 7)))
+                    if is_null:
+                        vals[col.name] = None
+                    else:
+                        vals[col.name] = decode_column_value(
+                            col,
+                            row_payload,
+                            raw,
+                            hdr.page_count,
+                            used_pages,
+                            f"{tbl.name}@({cur},{s})",
+                        )
+                tuples.append(
+                    {
+                        "page_id": cur,
+                        "slot_idx": s,
+                        "xmin": xmin,
+                        "xmax": xmax,
+                        "prev_rid": None if mvcc_prev_pg == INVALID_PAGE_ID else [mvcc_prev_pg, mvcc_prev_slot],
+                        "values": vals,
+                    }
+                )
+            prev_expected = cur
+            cur = next_pg
+
+        if tbl.last_page_id != INVALID_PAGE_ID and pages_visited and pages_visited[-1] != tbl.last_page_id:
+            warnings.append(
+                f"Table {tbl.name} last_page_id={tbl.last_page_id} != tail page {pages_visited[-1]}"
+            )
+
+        results[tbl.name] = {
+            "table_id": tbl.table_id,
+            "row_stride": tbl.row_stride,
+            "pages": pages_visited,
+            "occupied_slots": len(tuples),
+            "tuples": tuples,
+        }
+    return results
+
+
+def decode_btree_sort_key(key_parts: List[Tuple[int, int]], raw_key: bytes) -> Any:
+    parts: List[Any] = []
+    off = 0
+    for kt, kb in key_parts:
+        chunk = raw_key[off : off + kb]
+        off += kb
+        if kt == 5:
+            parts.append(int(chunk[0] != 0))
+        elif kt in (1, 2, 3, 4, 6):
+            parts.append(decode_scalar_bytes(kt, chunk))
+        elif kt == 8:
+            ln = u16_le(chunk, 0)
+            parts.append(chunk[2 : 2 + ln])
+        else:
+            parts.append(chunk)
+    return tuple(parts)
+
+
+def parse_btree_indexes(
+    raw: bytes,
+    hdr: FileHeader,
+    indexes: List[IndexSchema],
+    used_pages: Dict[int, str],
+    page_summaries: Dict[int, Dict[str, Any]],
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for idx in indexes:
+        node_pages: List[int] = []
+        leaf_chain: List[int] = []
+        total_leaf_entries = 0
+        nodes_detail: List[Dict[str, Any]] = []
+
+        if idx.root_page_id != INVALID_PAGE_ID:
+            queue = [idx.root_page_id]
+            visited: Set[int] = set()
+            while queue:
+                pg = queue.pop(0)
+                if pg in visited:
+                    raise ValueError(f"Index {idx.name}: cycle at node page {pg}")
+                if pg >= hdr.page_count:
+                    raise ValueError(f"Index {idx.name}: node page {pg} >= page_count {hdr.page_count}")
+                visited.add(pg)
+                node_pages.append(pg)
+                if pg in used_pages:
+                    raise ValueError(f"Page {pg} double-claimed as {used_pages[pg]} and BTree({idx.name})")
+                used_pages[pg] = f"BTree({idx.name})"
+
+                p = raw[pg * PAGE_SIZE : (pg + 1) * PAGE_SIZE]
+                ptype = p[0]
+                is_leaf = p[1]
+                key_size = u16_le(p, 2)
+                key_count = u16_le(p, 4)
+                max_keys = u16_le(p, 6)
+                next_leaf = u32_le(p, 8)
+                child0 = u32_le(p, 12)
+
+                if key_size != idx.key_bytes:
+                    raise ValueError(
+                        f"Index {idx.name} page {pg}: key_size={key_size} != index.key_bytes={idx.key_bytes}"
+                    )
+
+                entries: List[Dict[str, Any]] = []
+                prev_composite: Optional[Tuple[Any, int, int]] = None
+                if is_leaf == 1:
+                    if ptype != 5:
+                        raise ValueError(f"Index {idx.name} leaf page {pg} page_type={ptype} != 5")
+                    exp_max = (PAGE_SIZE - 24) // (key_size + 6)
+                    if max_keys != exp_max:
+                        raise ValueError(
+                            f"Index {idx.name} leaf page {pg} max_keys={max_keys} != spec formula {exp_max}"
+                        )
+                    if key_count > max_keys:
+                        raise ValueError(f"Index {idx.name} leaf page {pg} key_count={key_count} > {max_keys}")
+                    stride = key_size + 6
+                    for i in range(key_count):
+                        eoff = 24 + i * stride
+                        raw_key = p[eoff : eoff + key_size]
+                        rid_pg = u32_le(p, eoff + key_size)
+                        rid_sl = u16_le(p, eoff + key_size + 4)
+                        comp = (decode_btree_sort_key(idx.key_parts, raw_key), rid_pg, rid_sl)
+                        if prev_composite is not None and comp <= prev_composite:
+                            raise ValueError(
+                                f"Index {idx.name} leaf {pg} unsorted entry[{i}]: {comp!r} <= {prev_composite!r}"
+                            )
+                        prev_composite = comp
+                        entries.append(
+                            {"rid_page_id": rid_pg, "rid_slot_idx": rid_sl, "right_child": None, "comp_key": comp[0]}
+                        )
+                    total_leaf_entries += key_count
+                elif is_leaf == 0:
+                    if ptype != 4:
+                        raise ValueError(f"Index {idx.name} internal page {pg} page_type={ptype} != 4")
+                    exp_max = (PAGE_SIZE - 24) // (key_size + 10)
+                    if max_keys != exp_max:
+                        raise ValueError(
+                            f"Index {idx.name} internal page {pg} max_keys={max_keys} != spec formula {exp_max}"
+                        )
+                    if key_count > max_keys:
+                        raise ValueError(
+                            f"Index {idx.name} internal page {pg} key_count={key_count} > {max_keys}"
+                        )
+                    if child0 != INVALID_PAGE_ID:
+                        queue.append(child0)
+                    stride = key_size + 10
+                    for i in range(key_count):
+                        eoff = 24 + i * stride
+                        raw_key = p[eoff : eoff + key_size]
+                        rid_pg = u32_le(p, eoff + key_size)
+                        rid_sl = u16_le(p, eoff + key_size + 4)
+                        rchild = u32_le(p, eoff + key_size + 6)
+                        comp = (decode_btree_sort_key(idx.key_parts, raw_key), rid_pg, rid_sl)
+                        if prev_composite is not None and comp <= prev_composite:
+                            raise ValueError(
+                                f"Index {idx.name} internal {pg} unsorted entry[{i}]: {comp!r} <= {prev_composite!r}"
+                            )
+                        prev_composite = comp
+                        entries.append({"rid_page_id": rid_pg, "rid_slot_idx": rid_sl, "right_child": rchild})
+                        queue.append(rchild)
+                else:
+                    raise ValueError(f"Index {idx.name} page {pg} invalid is_leaf={is_leaf}")
+
+                page_summaries[pg] = {
+                    "page_id": pg,
+                    "page_type": ptype,
+                    "key_count": key_count,
+                    "max_keys": max_keys,
+                    "is_leaf": is_leaf == 1,
+                }
+                nodes_detail.append(
+                    {
+                        "page_id": pg,
+                        "is_leaf": is_leaf == 1,
+                        "key_size": key_size,
+                        "key_count": key_count,
+                        "max_keys": max_keys,
+                        "next_leaf": None if next_leaf == INVALID_PAGE_ID else next_leaf,
+                        "child0": None if child0 == INVALID_PAGE_ID else child0,
+                        "entries": entries,
+                    }
+                )
+
+            cur = idx.root_page_id
+            while cur != INVALID_PAGE_ID:
+                p = raw[cur * PAGE_SIZE : (cur + 1) * PAGE_SIZE]
+                if p[1] == 1:
+                    break
+                cur = u32_le(p, 12)
+            leaf_seen: Set[int] = set()
+            prev_leaf_max: Optional[Tuple[Any, int, int]] = None
+            while cur != INVALID_PAGE_ID:
+                if cur in leaf_seen:
+                    raise ValueError(f"Index {idx.name}: cycle in next_leaf at page {cur}")
+                leaf_seen.add(cur)
+                leaf_chain.append(cur)
+                lp = raw[cur * PAGE_SIZE : (cur + 1) * PAGE_SIZE]
+                lkc = u16_le(lp, 4)
+                lstride = idx.key_bytes + 6
+                for i in range(lkc):
+                    eoff = 24 + i * lstride
+                    rk = lp[eoff : eoff + idx.key_bytes]
+                    rp = u32_le(lp, eoff + idx.key_bytes)
+                    rs = u16_le(lp, eoff + idx.key_bytes + 4)
+                    comp = (decode_btree_sort_key(idx.key_parts, rk), rp, rs)
+                    if prev_leaf_max is not None and comp <= prev_leaf_max:
+                        raise ValueError(
+                            f"Index {idx.name} leaf chain order violation at leaf {cur}: {comp!r} <= {prev_leaf_max!r}"
+                        )
+                    prev_leaf_max = comp
+                cur = u32_le(raw, cur * PAGE_SIZE + 8)
+
+        out[idx.name] = {
+            "index_id": idx.index_id,
+            "table_id": idx.table_id,
+            "root_page_id": None if idx.root_page_id == INVALID_PAGE_ID else idx.root_page_id,
+            "key_bytes": idx.key_bytes,
+            "node_pages": node_pages,
+            "leaf_chain_count": len(leaf_chain),
+            "total_nodes": len(node_pages),
+            "leaf_entries": total_leaf_entries,
+            "nodes": nodes_detail,
+        }
+    return out
+
+
+def parse_free_list(raw: bytes, hdr: FileHeader, used_pages: Dict[int, str]) -> List[int]:
+    free_pages: List[int] = []
+    cur = hdr.free_page_head
+    visited: Set[int] = set()
+    while cur != INVALID_PAGE_ID:
+        if cur in visited:
+            raise ValueError(f"Cycle detected in free_page_head chain at page {cur}")
+        if cur >= hdr.page_count:
+            raise ValueError(f"Free page {cur} >= page_count {hdr.page_count}")
+        visited.add(cur)
+        if cur in used_pages:
+            raise ValueError(f"Page {cur} is in BOTH free list and {used_pages[cur]}")
+        used_pages[cur] = "Free"
+
+        p = raw[cur * PAGE_SIZE : (cur + 1) * PAGE_SIZE]
+        if p[0] != 6:
+            raise ValueError(f"Free page {cur} has page_type={p[0]}, expected 6")
+        free_pages.append(cur)
+        cur = u32_le(p, 4)
+    return free_pages
+
+
+def parse_wal(wal_path: str) -> Dict[str, Any]:
+    with open(wal_path, "rb") as f:
+        data = f.read()
+    if len(data) < 16:
+        raise ValueError(f"WAL file smaller than 16B header: {len(data)}B")
+    magic = data[0:4]
+    if magic != b"CNWL":
+        raise ValueError(f"Invalid WAL magic: {magic!r}")
+    version = u32_le(data, 4)
+    if version != 1:
+        raise ValueError(f"Unexpected WAL version {version}, expected 1")
+    reserved = u64_le(data, 8)
+    if reserved != 0:
+        raise ValueError(f"Unexpected WAL reserved field {reserved}")
+
+    pos = 16
+    frames: List[Dict[str, Any]] = []
+    while pos < len(data):
+        if pos + 8 > len(data):
+            raise ValueError(f"Truncated WAL frame header at byte offset {pos}")
+        payload_len = u32_le(data, pos)
+        stored_crc = u32_le(data, pos + 4)
+        if pos + 8 + payload_len > len(data):
+            raise ValueError(
+                f"Truncated WAL payload at offset {pos}: need {payload_len}B, have {len(data) - pos - 8}B"
+            )
+        payload = data[pos + 8 : pos + 8 + payload_len]
+        # Spec §3.2: CRC-32 covers payload ONLY (payload_len excluded).
+        calc_crc = crc32_ieee(payload)
+        if calc_crc != stored_crc:
+            raise ValueError(
+                f"WAL frame CRC mismatch at offset {pos}: stored=0x{stored_crc:08x}, calc=0x{calc_crc:08x}"
+            )
+        if payload_len < 25:
+            raise ValueError(f"WAL frame payload_len={payload_len} < 25B meta")
+        lsn = u64_le(payload, 0)
+        txn_id = u64_le(payload, 8)
+        rtype = payload[16]
+        page_id = u32_le(payload, 17)
+        offset = u16_le(payload, 21)
+        data_len = u16_le(payload, 23)
+
+        if rtype not in WAL_TYPES:
+            raise ValueError(f"Unknown WAL record type {rtype} at offset {pos}")
+        if rtype == 4:  # PageDelta
+            if payload_len != 25 + 2 * data_len or offset + data_len > PAGE_SIZE:
+                raise ValueError(f"Invalid PageDelta lengths at offset {pos}")
+        elif rtype == 6:  # PageInit
+            if payload_len != 25 + data_len or offset + data_len > PAGE_SIZE:
+                raise ValueError(f"Invalid PageInit lengths at offset {pos}")
+        else:
+            if payload_len != 25 or data_len != 0:
+                raise ValueError(f"Invalid {WAL_TYPES[rtype]} lengths at offset {pos}")
+
+        frames.append(
+            {
+                "lsn": lsn,
+                "txn_id": txn_id,
+                "type": WAL_TYPES[rtype],
+                "page_id": None if page_id == INVALID_PAGE_ID else page_id,
+                "offset": offset,
+                "data_len": data_len,
+                "crc32": stored_crc,
+            }
+        )
+        pos += 8 + payload_len
+
+    return {
+        "file_bytes": len(data),
+        "version": version,
+        "frame_count": len(frames),
+        "frames": frames,
+    }
+
+
+def verify_db(db_path: str, wal_path: Optional[str]) -> Dict[str, Any]:
+    with open(db_path, "rb") as f:
+        raw = f.read()
+    if len(raw) < PAGE_SIZE or len(raw) % PAGE_SIZE != 0:
+        raise ValueError(f"DB size {len(raw)} is not a positive multiple of {PAGE_SIZE}")
+
+    warnings: List[str] = []
+    used_pages: Dict[int, str] = {0: "FileHeader"}
+    page_summaries: Dict[int, Dict[str, Any]] = {}
+    hdr = parse_file_header(raw[0:PAGE_SIZE], warnings)
+    expected_bytes = hdr.page_count * PAGE_SIZE
+    if len(raw) != expected_bytes:
+        raise ValueError(f"File size {len(raw)} != hdr.page_count * 8192 ({expected_bytes})")
+
+    cat_next_tid, cat_next_iid, tables, indexes, cat_pages = parse_catalog(raw, hdr, used_pages)
+    if cat_next_tid != hdr.next_table_id:
+        warnings.append(
+            f"FileHeader next_table_id={hdr.next_table_id} != Catalog next_table_id={cat_next_tid}"
+        )
+    if cat_next_iid != hdr.next_index_id:
+        warnings.append(
+            f"FileHeader next_index_id={hdr.next_index_id} != Catalog next_index_id={cat_next_iid}"
+        )
+
+    table_data = parse_tables_data(raw, hdr, tables, used_pages, warnings, page_summaries)
+    index_data = parse_btree_indexes(raw, hdr, indexes, used_pages, page_summaries)
+    free_pages = parse_free_list(raw, hdr, used_pages)
+
+    # Invariants 1 & 2: B+Tree <-> occupied TupleData slot bijection (after clean close/recovery)
+    tbl_by_id = {t.table_id: t for t in tables}
+    for idx in indexes:
+        tbl = tbl_by_id.get(idx.table_id)
+        if tbl is None:
+            raise ValueError(f"Index {idx.name} references missing table_id={idx.table_id}")
+        tuples_list = table_data[tbl.name]["tuples"]
+        slot_by_rid = {(tu["page_id"], tu["slot_idx"]): tu for tu in tuples_list}
+
+        idx_pairs: Set[Tuple[Any, int, int]] = set()
+        for nd in index_data[idx.name]["nodes"]:
+            if not nd["is_leaf"]:
+                continue
+            for en in nd["entries"]:
+                rid = (en["rid_page_id"], en["rid_slot_idx"])
+                if rid not in slot_by_rid:
+                    raise ValueError(f"Dangling RID {rid} in index {idx.name} on table {tbl.name}")
+                idx_pairs.add((en["comp_key"], rid[0], rid[1]))
+
+        # Strip raw comp_key from JSON output if not needed; keep JSON clean
+        for nd in index_data[idx.name]["nodes"]:
+            for en in nd["entries"]:
+                en.pop("comp_key", None)
+
+        # Invariant 2: Every live (xmax == 0) non-NULL tuple must be indexed
+        for tu in tuples_list:
+            if tu["xmax"] != 0:
+                continue
+            key_parts_vals: List[Any] = []
+            has_null = False
+            for cid in idx.col_idxs:
+                col = tbl.columns[cid]
+                val = tu["values"][col.name]
+                if val is None:
+                    has_null = True
+                    break
+                if col.col_type == 5:
+                    key_parts_vals.append(int(bool(val)))
+                elif col.col_type == 6:
+                    key_parts_vals.append(val["timestamp_epoch_us"])
+                elif col.col_type == 7:
+                    key_parts_vals.append(bytes.fromhex(val.replace("-", "")))
+                elif col.col_type == 8:
+                    key_parts_vals.append(val.encode("utf-8"))
+                else:
+                    key_parts_vals.append(val)
+            if not has_null:
+                expected = (tuple(key_parts_vals), tu["page_id"], tu["slot_idx"])
+                if expected not in idx_pairs:
+                    raise ValueError(
+                        f"Missing index entry {expected!r} in index {idx.name} for live tuple in {tbl.name}"
+                    )
+
+    unaccounted = [p for p in range(hdr.page_count) if p not in used_pages]
+    if unaccounted:
+        raise ValueError(
+            f"Unaccounted pages (not reachable from header/catalog/tables/indexes/free): {unaccounted}"
+        )
+
+    result: Dict[str, Any] = {
+        "file_header": {
+            "magic": hdr.magic,
+            "version": hdr.version,
+            "page_size": hdr.page_size,
+            "page_count": hdr.page_count,
+            "catalog_page_id": None if hdr.catalog_page_id == INVALID_PAGE_ID else hdr.catalog_page_id,
+            "next_table_id": hdr.next_table_id,
+            "next_index_id": hdr.next_index_id,
+            "free_page_head": None if hdr.free_page_head == INVALID_PAGE_ID else hdr.free_page_head,
+            "next_txn_id": hdr.next_txn_id,
+            "checkpoint_lsn": hdr.checkpoint_lsn,
+            "stored_crc32": hdr.crc32,
+            "crc_valid": hdr.crc_valid,
+        },
+        "catalog_pages": cat_pages,
+        "free_pages": free_pages,
+        "page_summaries": page_summaries,
+        "tables": [
+            {
+                "table_id": t.table_id,
+                "name": t.name,
+                "first_page_id": None if t.first_page_id == INVALID_PAGE_ID else t.first_page_id,
+                "last_page_id": None if t.last_page_id == INVALID_PAGE_ID else t.last_page_id,
+                "page_count": len(table_data[t.name]["pages"]),
+                "row_stride": t.row_stride,
+                "columns": [
+                    {
+                        "name": c.name,
+                        "type": c.col_type,
+                        "type_name": c.type_name,
+                        "char_len": c.char_len,
+                        "storage_bytes": c.storage_bytes,
+                        "byte_offset": c.byte_offset,
+                        "not_null": c.not_null,
+                        "primary_key": c.primary_key,
+                        "unique": c.unique,
+                    }
+                    for c in t.columns
+                ],
+                "data": table_data[t.name],
+            }
+            for t in tables
+        ],
+        "indexes": index_data,
+        "warnings": warnings,
+    }
+
+    if wal_path and os.path.exists(wal_path):
+        result["wal"] = parse_wal(wal_path)
+
+    return result
+
+
+def compare_with_inspector(parsed: Dict[str, Any], cli_path: str, db_path: str) -> None:
+    proc = subprocess.run(
+        [cli_path, db_path, "--inspect-json"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    insp = json.loads(proc.stdout.decode("utf-8"))
+
+    # 1. FileHeader
+    for k, pv in parsed["file_header"].items():
+        iv = insp["file_header"][k]
+        if pv != iv:
+            raise AssertionError(f"FileHeader.{k} mismatch: py={pv!r} vs inspector={iv!r}")
+
+    # 2. Tables & Column layouts
+    py_tables = {t["name"]: t for t in parsed["tables"]}
+    in_tables = {t["name"]: t for t in insp["tables"]}
+    if set(py_tables.keys()) != set(in_tables.keys()):
+        raise AssertionError(f"Tables mismatch: py={set(py_tables)} vs inspector={set(in_tables)}")
+    for tname, pt in py_tables.items():
+        it = in_tables[tname]
+        for k in ("table_id", "first_page_id", "last_page_id", "page_count", "row_stride"):
+            if pt[k] != it[k]:
+                raise AssertionError(f"Table {tname}.{k}: py={pt[k]!r} vs inspector={it[k]!r}")
+        if pt["data"]["occupied_slots"] != it["total_slots_occupied"]:
+            raise AssertionError(
+                f"Table {tname} occupied_slots mismatch: py={pt['data']['occupied_slots']} vs inspector={it['total_slots_occupied']}"
+            )
+        if len(pt["columns"]) != len(it["columns"]):
+            raise AssertionError(f"Table {tname} column count mismatch")
+        for pc, ic in zip(pt["columns"], it["columns"]):
+            for k in ("name", "type", "char_len", "storage_bytes", "byte_offset"):
+                if pc[k] != ic[k]:
+                    raise AssertionError(f"{tname}.{pc['name']}.{k}: py={pc[k]!r} vs inspector={ic[k]!r}")
+
+    # 3. Per-page summaries
+    in_pages = {p["page_id"]: p for p in insp["pages"]}
+    if len(in_pages) != parsed["file_header"]["page_count"]:
+        raise AssertionError("Page count mismatch vs Inspector pages")
+    for pid, ps in parsed["page_summaries"].items():
+        ip = in_pages[pid]
+        for k, pv in ps.items():
+            if ip[k] != pv:
+                raise AssertionError(f"Page {pid}.{k}: py={pv!r} vs inspector={ip[k]!r}")
+
+    # 4. B+Trees
+    in_btrees = {b["index_name"]: b for b in insp["btrees"]}
+    if set(parsed["indexes"].keys()) != set(in_btrees.keys()):
+        raise AssertionError(f"Index set mismatch: py={set(parsed['indexes'])} vs inspector={set(in_btrees)}")
+    for iname, pb in parsed["indexes"].items():
+        ib = in_btrees[iname]
+        for k in ("root_page_id", "key_bytes", "total_nodes"):
+            if pb[k] != ib[k]:
+                raise AssertionError(f"BTree {iname}.{k}: py={pb[k]!r} vs inspector={ib[k]!r}")
+        if pb["leaf_entries"] != ib["total_entries"]:
+            raise AssertionError(
+                f"BTree {iname}.total_entries: py={pb['leaf_entries']} vs inspector={ib['total_entries']}"
+            )
+        p_nodes = {n["page_id"]: n for n in pb["nodes"]}
+        i_nodes = {n["page_id"]: n for n in ib["nodes"]}
+        if set(p_nodes.keys()) != set(i_nodes.keys()):
+            raise AssertionError(f"BTree {iname} node page set mismatch")
+        for npid, pn in p_nodes.items():
+            inode = i_nodes[npid]
+            for k in ("is_leaf", "key_size", "key_count", "max_keys", "next_leaf", "child0"):
+                if pn[k] != inode[k]:
+                    raise AssertionError(f"BTree {iname} node {npid}.{k}: py={pn[k]!r} vs inspector={inode[k]!r}")
+            if len(pn["entries"]) != len(inode["entries"]):
+                raise AssertionError(f"BTree {iname} node {npid} entry count mismatch")
+            for idx_e, (pe, ie) in enumerate(zip(pn["entries"], inode["entries"])):
+                for ek in ("rid_page_id", "rid_slot_idx", "right_child"):
+                    if pe[ek] != ie[ek]:
+                        raise AssertionError(
+                            f"BTree {iname} node {npid}[{idx_e}].{ek}: py={pe[ek]!r} vs inspector={ie[ek]!r}"
+                        )
+
+    # 5. WAL header
+    if "wal" in parsed:
+        if parsed["wal"]["version"] != insp["wal"]["version"]:
+            raise AssertionError("WAL version mismatch")
+
+
+def run_self_test(cli_path: str) -> None:
+    tmp_dir = tempfile.mkdtemp(prefix="canon_verify_")
+    try:
+        db_path = os.path.join(tmp_dir, "spec_check.cdb")
+        # Step A: All 10 types, negative ints/floats/pre-1970 timestamp, >18KB LOBs, multi-level BTree, middle free page
+        big_clob = ("CanonDB-CLOB-Verify-" * 1000)[:19000]
+        big_blob_hex = ("ABCD1234" * 2400)  # 9600 bytes (> 8172, spans 2 LobData chunks)
+        lines = [
+            "CREATE TABLE temp_hole (id INT32 PRIMARY KEY, pad CHAR(1200) NOT NULL);",
+            "INSERT INTO temp_hole VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e');",
+            "CREATE TABLE all_types ("
+            "id INT32 PRIMARY KEY, i64 INT64 NOT NULL, u64 UINT64, f64 FLOAT64, "
+            "flag BOOL, ts TIMESTAMP, uid UUID UNIQUE, ch CHAR(32) UNIQUE, txt CLOB, bin BLOB);",
+            "INSERT INTO all_types VALUES "
+            "(10, -900000000000, 1800000000000, 3.14159265, true, TIMESTAMP '2026-12-06T10:11:12Z', "
+            "UUID '12345678-9abc-def0-1234-56789abcdef0', 'hello CanonDB', "
+            f"CLOB '{big_clob}', X'{big_blob_hex}'), "
+            "(-5, 42, NULL, -125.75, false, TIMESTAMP '1969-12-31T23:59:59Z', "
+            "UUID 'ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb', 'utf8-한국어', NULL, X'00010203');",
+            "CREATE TABLE split_int (id INT32 PRIMARY KEY, name CHAR(64) UNIQUE NOT NULL);",
+            "CREATE INDEX ix_split_comp ON split_int (id, name);",
+            "BEGIN;",
+        ]
+        # Insert enough rows (~850 -> INT32 leaf max_keys=(8192-24)/(4+6)=816, so >=2 leaf + internal root; CHAR(64) key_size=66 max_keys=113 -> height>=2)
+        for k in range(-425, 425):
+            lines.append(f"INSERT INTO split_int VALUES ({k}, 'key-{k:+05d}');")
+        lines.append("COMMIT;")
+        lines.append("DROP TABLE temp_hole;")  # creates middle Free pages in free_page_head chain
+
+        sql_script = "\n".join(lines) + "\n"
+        res = subprocess.run(
+            [cli_path, db_path],
+            input=sql_script.encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        if b"Error:" in res.stderr:
+            raise RuntimeError(f"CLI reported error during fixture creation:\n{res.stderr.decode('utf-8', 'replace')}")
+
+        parsed = verify_db(db_path, f"{db_path}.wal")
+        compare_with_inspector(parsed, cli_path, db_path)
+
+        # Verify height > 1 was actually exercised on split_int indexes and free_pages is non-empty
+        if parsed["indexes"]["__pk_split_int_id"]["total_nodes"] < 2:
+            raise AssertionError("Expected multi-node BTree split on __pk_split_int_id")
+        if parsed["indexes"]["__uniq_split_int_name"]["total_nodes"] < 5:
+            raise AssertionError("Expected multi-node BTree split on __uniq_split_int_name")
+        if not parsed["free_pages"]:
+            raise AssertionError("Expected non-empty free_pages after dropping middle table temp_hole")
+
+        # Cross-check decoded row values directly against SQL SELECT output
+        tmap = {t["name"]: t for t in parsed["tables"]}
+        all_rows = {
+            r["values"]["id"]: r["values"]
+            for r in tmap["all_types"]["data"]["tuples"]
+            if r["xmax"] == 0
+        }
+        if len(all_rows) != 2 or all_rows[-5]["u64"] is not None or all_rows[-5]["txt"] is not None:
+            raise AssertionError(f"Unexpected NULL/row count in all_types: {all_rows}")
+        if all_rows[10]["uid"] != "12345678-9abc-def0-1234-56789abcdef0":
+            raise AssertionError(f"UUID byte-order mismatch: {all_rows[10]['uid']}")
+        if all_rows[10]["ch"] != "hello CanonDB" or all_rows[-5]["ch"] != "utf8-한국어":
+            raise AssertionError(f"CHAR(N) decode mismatch: {all_rows}")
+        if all_rows[-5]["ts"]["timestamp_epoch_us"] >= 0:
+            raise AssertionError(f"Pre-1970 TIMESTAMP should be negative: {all_rows[-5]['ts']}")
+        if all_rows[10]["txt"]["bytes"] != len(big_clob.encode("utf-8")):
+            raise AssertionError("CLOB byte_length mismatch")
+        if all_rows[10]["bin"]["bytes"] != len(big_blob_hex) // 2:
+            raise AssertionError("BLOB byte_length mismatch")
+
+        # Step B: Exercise non-empty .cdb.wal with live BeginTxn + PageDelta + PageInit (LobData) + Checkpoint
+        wal_db = os.path.join(tmp_dir, "wal_live.cdb")
+        snap_db = os.path.join(tmp_dir, "wal_snap.cdb")
+        snap_wal = os.path.join(tmp_dir, "wal_snap.cdb.wal")
+        proc = subprocess.Popen(
+            [cli_path, wal_db],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(b"CREATE TABLE wt (id INT32 PRIMARY KEY, v CHAR(16) NOT NULL, doc CLOB);\n")
+        proc.stdin.write(b"BEGIN;\n")
+        proc.stdin.write(b"INSERT INTO wt VALUES (1, 'one', CLOB 'wal-lob-payload'), (2, 'two', NULL);\n")
+        proc.stdin.write(b"UPDATE wt SET v = 'ONE' WHERE id = 1;\n")
+        proc.stdin.write(b".checkpoint\n")
+        proc.stdin.flush()
+        # Wait until "Checkpoint OK" appears on stdout
+        deadline = time.time() + 10.0
+        buf = b""
+        while time.time() < deadline:
+            chunk = proc.stdout.readline()
+            if not chunk:
+                break
+            buf += chunk
+            if b"Checkpoint OK" in buf:
+                break
+        if b"Checkpoint OK" not in buf:
+            proc.kill()
+            raise RuntimeError(f"Did not observe Checkpoint OK; stdout={buf!r}")
+
+        shutil.copy2(wal_db, snap_db)
+        shutil.copy2(f"{wal_db}.wal", snap_wal)
+        proc.stdin.write(b"ROLLBACK;\n.quit\n")
+        proc.stdin.flush()
+        proc.wait(timeout=5)
+
+        wal_parsed = parse_wal(snap_wal)
+        if wal_parsed["frame_count"] == 0:
+            raise AssertionError("Expected non-zero WAL frames during active uncommitted transaction checkpoint")
+        types_seen = {fr["type"] for fr in wal_parsed["frames"]}
+        for required_wt in ("BeginTxn", "PageDelta", "PageInit"):
+            if required_wt not in types_seen:
+                raise AssertionError(f"Expected {required_wt} in WAL, saw {types_seen}")
+
+        print(
+            f"SELF-TEST PASSED: all_types+split+free_pages={len(parsed['free_pages'])}, "
+            f"__uniq_split_int_name nodes={parsed['indexes']['__uniq_split_int_name']['total_nodes']}, "
+            f"WAL frames={wal_parsed['frame_count']} ({sorted(types_seen)}), "
+            f"warnings={len(parsed['warnings'])}"
+        )
+        for w in parsed["warnings"]:
+            print(f"  NOTE/WARNING: {w}")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Spec-driven binary format verifier for CanonDB")
+    parser.add_argument("db_path", nargs="?", help="Path to .cdb database file")
+    parser.add_argument("--wal", dest="wal_path", default=None, help="Path to .cdb.wal file (default: <db_path>.wal)")
+    parser.add_argument("--compare-cli", dest="cli_path", default=None, help="Cross-check against canon_cli --inspect-json")
+    parser.add_argument("--self-test", dest="self_test_cli", default=None, help="Generate fixture DB+WAL via canon_cli and verify end-to-end")
+    parser.add_argument("--json", action="store_true", help="Print full parsed structure as JSON")
+    args = parser.parse_args()
+
+    if args.self_test_cli:
+        run_self_test(args.self_test_cli)
+        return 0
+    if not args.db_path:
+        parser.error("db_path is required unless --self-test is given")
+
+    wal_path = args.wal_path if args.wal_path is not None else f"{args.db_path}.wal"
+    summary = verify_db(args.db_path, wal_path)
+    if args.cli_path:
+        compare_with_inspector(summary, args.cli_path, args.db_path)
+
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        hdr = summary["file_header"]
+        print(
+            f"VERIFIED {args.db_path}: pages={hdr['page_count']}, "
+            f"tables={len(summary['tables'])}, indexes={len(summary['indexes'])}, "
+            f"free_pages={len(summary['free_pages'])}, crc_valid={hdr['crc_valid']}"
+        )
+        if "wal" in summary:
+            print(f"VERIFIED WAL: bytes={summary['wal']['file_bytes']}, frames={summary['wal']['frame_count']}")
+        if summary["warnings"]:
+            print("WARNINGS:")
+            for w in summary["warnings"]:
+                print(f"  - {w}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

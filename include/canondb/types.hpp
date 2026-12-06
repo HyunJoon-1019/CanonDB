@@ -233,6 +233,9 @@ struct QueryOutput {
 struct DbConfig {
     size_t buffer_pool_pages = 512; // 512 * 8KB = 4 MB buffer pool
     bool sync_wal_on_commit = true;
+    bool enable_prefetch = true;
+    bool allow_corrupt_wal_truncation = false;
+    bool read_only = false;
 };
 
 struct DbStats {
