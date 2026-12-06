@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <set>
 #include <string>
 #include <thread>
@@ -1438,4 +1439,197 @@ TEST(CanonPhase4FeaturesTest, CompositeIndexMetadataTruncateTableIndexIfExistsAn
 
     ro2.Value()->Close();
     ro1.Value()->Close();
+}
+
+TEST(CanonBTreeLogicalWalTest, LeafOpsLogLogicalRecordsAndSurviveRedoUndoRollback) {
+    // 1. 로그 양: 인덱스 두 개가 붙은 테이블에 대량 삽입할 때 행당 WAL 바이트.
+    //    리프 삽입이 물리 델타로 되돌아가면(바뀐 바이트 구간의 전·후 이미지)
+    //    행당 수 KB 가 되므로 이 상한에서 바로 걸립니다.
+    {
+        TempDb tmp("wal_volume");
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL, amt FLOAT64 NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_grp ON t (grp);").IsOk());
+
+        const int64_t kRows = 2000;
+        const uint64_t before = db->Stats().wal_bytes;
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < kRows; ++i) {
+            // grp 을 흩어 놓아 리프 중간 삽입이 실제로 일어나게 합니다.
+            const int64_t grp = (i * 7919) % 1000;
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?, ?);",
+                                    {Value{i}, Value{grp}, Value{static_cast<double>(i) * 1.5}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+        const uint64_t after = db->Stats().wal_bytes;
+        const double per_row = static_cast<double>(after - before) / static_cast<double>(kRows);
+        std::cout << "[logical WAL] 행당 WAL 바이트 = " << per_row << "\n";
+        EXPECT_LT(per_row, 1000.0)
+            << "리프 삽입이 다시 물리 델타로 적히는 것 같습니다 (행당 " << per_row << " B)";
+        db->Close();
+    }
+
+    // 2. 커밋된 논리 레코드의 Redo, 그리고 같은 WAL 을 두 번 적용해도 같은 결과(멱등).
+    {
+        TempDb tmp("logical_redo");
+        std::filesystem::path snap_db = tmp.Path();
+        snap_db += ".snap";
+        std::filesystem::path snap_wal = tmp.WalPath();
+        snap_wal += ".snap";
+
+        {
+            DbConfig cfg;
+            cfg.sync_wal_on_commit = true;
+            auto db = Database::Open(tmp.Path(), cfg).Value();
+            ASSERT_TRUE(db->Execute(
+                "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL);").IsOk());
+            ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_grp ON t (grp);").IsOk());
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int64_t i = 0; i < 600; ++i) {
+                ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                        {Value{i}, Value{(i * 7919) % 300}}).IsOk());
+            }
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+            std::filesystem::copy_file(tmp.Path(), snap_db,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(tmp.WalPath(), snap_wal,
+                                       std::filesystem::copy_options::overwrite_existing);
+            db->Close();
+        }
+
+        auto restore = [&]() {
+            std::filesystem::copy_file(snap_db, tmp.Path(),
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                       std::filesystem::copy_options::overwrite_existing);
+        };
+        auto counts = [](Database& db) {
+            auto seq = db.Execute("SELECT COUNT(*) FROM t;").Value();
+            auto idx = db.Execute("SELECT COUNT(*) FROM t WHERE grp BETWEEN 0 AND 100000;").Value();
+            return std::pair<int64_t, int64_t>{std::get<int64_t>(seq.rows[0][0]),
+                                               std::get<int64_t>(idx.rows[0][0])};
+        };
+
+        restore();
+        {
+            auto db = Database::Open(tmp.Path()).Value();
+            const auto c = counts(*db);
+            EXPECT_EQ(c.first, 600);
+            EXPECT_EQ(c.second, 600) << "순차 스캔과 인덱스 스캔이 갈립니다";
+            db->Close();
+        }
+
+        // 이미 적용이 끝난 데이터 파일에 같은 WAL 을 다시 물려 복구를 한 번 더
+        // 돌립니다. 적용기가 멱등하지 않으면 리프에 중복 엔트리가 생겨
+        // 인덱스 스캔이 순차 스캔보다 많이 셉니다.
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        {
+            auto reopened = Database::Open(tmp.Path());
+            ASSERT_TRUE(reopened.IsOk()) << reopened.Error();
+            auto db = std::move(reopened).Value();
+            const auto c = counts(*db);
+            EXPECT_EQ(c.first, 600);
+            EXPECT_EQ(c.second, 600) << "같은 WAL 재적용에서 멱등성이 깨졌습니다";
+            db->Close();
+        }
+
+        std::error_code ec;
+        std::filesystem::remove(snap_db, ec);
+        std::filesystem::remove(snap_wal, ec);
+    }
+
+    // 3. 미커밋 논리 레코드의 크래시 Undo.
+    {
+        TempDb tmp("logical_undo");
+        std::filesystem::path snap_db = tmp.Path();
+        snap_db += ".snap";
+        std::filesystem::path snap_wal = tmp.WalPath();
+        snap_wal += ".snap";
+        {
+            DbConfig cfg;
+            cfg.sync_wal_on_commit = true;
+            auto db = Database::Open(tmp.Path(), cfg).Value();
+            ASSERT_TRUE(db->Execute(
+                "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL);").IsOk());
+            ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_grp ON t (grp);").IsOk());
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int64_t i = 0; i < 200; ++i) {
+                ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                        {Value{i}, Value{(i * 31) % 100}}).IsOk());
+            }
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+            // 커밋하지 않은 채로 더 넣고, 그 상태를 그대로 떠 둡니다.
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int64_t i = 200; i < 400; ++i) {
+                ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                        {Value{i}, Value{(i * 31) % 100}}).IsOk());
+            }
+            ASSERT_TRUE(db->Checkpoint().IsOk());
+            std::filesystem::copy_file(tmp.Path(), snap_db,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(tmp.WalPath(), snap_wal,
+                                       std::filesystem::copy_options::overwrite_existing);
+            ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+            db->Close();
+        }
+        std::filesystem::copy_file(snap_db, tmp.Path(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        {
+            auto db = Database::Open(tmp.Path()).Value();
+            auto seq = db->Execute("SELECT COUNT(*) FROM t;").Value();
+            auto idx = db->Execute("SELECT COUNT(*) FROM t WHERE grp BETWEEN 0 AND 100000;").Value();
+            EXPECT_EQ(std::get<int64_t>(seq.rows[0][0]), 200) << "미커밋 행이 살아남았습니다";
+            EXPECT_EQ(std::get<int64_t>(idx.rows[0][0]), 200)
+                << "미커밋 인덱스 엔트리가 되돌려지지 않았습니다";
+            db->Close();
+        }
+        std::error_code ec;
+        std::filesystem::remove(snap_db, ec);
+        std::filesystem::remove(snap_wal, ec);
+    }
+
+    // 4. 같은 프로세스 안에서의 ROLLBACK, 그리고 복합 키(CHAR 포함)·삭제 경로.
+    {
+        TempDb tmp("logical_rollback");
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, nm CHAR(16) NOT NULL, grp INT32 NOT NULL);").IsOk());
+        // 복합 키 + CHAR 파트로 파트 서술자 경로(n_parts > 1, 가변 폭)를 함께 태웁니다.
+        ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_nm_grp ON t (nm, grp);").IsOk());
+
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < 300; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?, ?);",
+                                    {Value{i}, Value{std::string("n") + std::to_string((i * 13) % 300)},
+                                     Value{static_cast<int32_t>(i % 7)}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 300; i < 500; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?, ?);",
+                                    {Value{i}, Value{std::string("n") + std::to_string(i)},
+                                     Value{static_cast<int32_t>(i % 7)}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+
+        auto seq1 = db->Execute("SELECT COUNT(*) FROM t;").Value();
+        auto idx1 = db->Execute("SELECT COUNT(*) FROM t WHERE nm >= 'n' AND nm <= 'nz';").Value();
+        EXPECT_EQ(std::get<int64_t>(seq1.rows[0][0]), 300);
+        EXPECT_EQ(std::get<int64_t>(idx1.rows[0][0]), 300) << "롤백 뒤 인덱스가 순차 스캔과 갈립니다";
+
+        // 삭제 경로(리프 논리 삭제) 후에도 두 스캔이 일치해야 합니다.
+        ASSERT_TRUE(db->Execute("DELETE FROM t WHERE id BETWEEN 100 AND 199;").IsOk());
+        ASSERT_TRUE(db->Execute("VACUUM;").IsOk());
+        auto seq2 = db->Execute("SELECT COUNT(*) FROM t;").Value();
+        auto idx2 = db->Execute("SELECT COUNT(*) FROM t WHERE nm >= 'n' AND nm <= 'nz';").Value();
+        EXPECT_EQ(std::get<int64_t>(seq2.rows[0][0]), 200);
+        EXPECT_EQ(std::get<int64_t>(idx2.rows[0][0]), 200) << "삭제 뒤 인덱스가 순차 스캔과 갈립니다";
+        db->Close();
+    }
 }

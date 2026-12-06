@@ -219,14 +219,31 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 - **메타 필드 크기 (`25 bytes` 고정)** + 가변 페이로드:
   - `PageDelta`: `payload_len = 25 + 2 * data_len` (범위: `25 <= payload_len <= 16,409`)
   - `PageInit`: `payload_len = 25 + data_len` (`old_bytes` 생략, 최대 `8,217`)
+  - `BTreeLeafInsert` / `BTreeLeafDelete`: `payload_len = 25 + data_len` (`old_bytes` 생략, `offset = 0` 미사용)
   - `BeginTxn` / `CommitTxn` / `AbortTxn` / `Checkpoint` / `FreePage`: `data_len = 0` (`payload_len = 25`, 총 프레임 `33 bytes`)
-  - `type` (`WalRecordType`): `1 = BeginTxn`, `2 = CommitTxn`, `3 = AbortTxn`, `4 = PageDelta`, `5 = Checkpoint`, `6 = PageInit`, `7 = FreePage`
+  - `type` (`WalRecordType`): `1 = BeginTxn`, `2 = CommitTxn`, `3 = AbortTxn`, `4 = PageDelta`, `5 = Checkpoint`, `6 = PageInit`, `7 = FreePage`, `8 = BTreeLeafInsert`, `9 = BTreeLeafDelete`
   - `BeginTxn` / `CommitTxn` / `AbortTxn` / `Checkpoint`: `page_id = 0xFFFFFFFF`, `offset = 0`, `data_len = 0` (`payload_len = 25`, 총 프레임 `33 bytes`)
   - `PageDelta`: 변경 전 이미지 `old_bytes[data_len]`과 변경 후 이미지 `new_bytes[data_len]`을 모두 포함해 단일 레코드로 Redo와 Undo를 모두 지원 (`offset + data_len <= 8192`).
   - `PageInit`: 방금 할당된 0-초기화 페이지(`LobData` 등)의 `new_bytes[8192]`만 기록해 2배 WAL 증폭을 제거하며, Undo 시 페이지를 `Free` 리스트로 반환합니다.
   - `FreePage`: 프리 리스트로 반환된 `page_id`를 기록해 크래시 복구 시 프리 리스트 일관성을 보존합니다.
+  - `BTreeLeafInsert`(`8`) / `BTreeLeafDelete`(`9`): **분할·병합이 없는 B+Tree 리프 삽입·삭제**를 바이트 구간이 아니라 논리 엔트리 단위로 기록합니다. 정렬된 리프 중간에 키를 끼우면 뒤쪽 엔트리가 모두 밀려 물리 델타의 변경 구간이 페이지 절반 규모가 되고, `PageDelta`는 그 구간을 전·후 이미지로 두 번 담기 때문에 `INSERT` 한 건당 로그가 수 KB씩 늘어납니다. 논리 레코드는 엔트리 하나만 담아 인덱스당 `25 + 1 + 3n + key_size + 6` bytes로 고정됩니다. (리프 분할, 내부 노드 수정, 노드 병합·회수는 그대로 `PageDelta` / `PageInit` / `FreePage`로 기록됩니다.)
+
+    ```text
+    payload (25B 메타 뒤, data_len = 1 + 3 * n_parts + key_size + 6):
+      +0                 n_parts         u8      1 이상 (복합 키의 파트 수)
+      +1                 파트 서술자     n_parts × 3B
+                           +0  type            u8      컬럼 타입 코드 (1..8; CLOB/BLOB 불가)
+                           +1  storage_bytes   u16 LE  해당 파트의 고정 폭
+      +1+3n              key_bytes       key_size B (= Σ storage_bytes, 1..256)
+      +1+3n+key_size     rid_page_id     u32 LE
+      +5+3n+key_size     rid_slot_idx    u16 LE
+    ```
+
+    키 파트 서술자를 함께 싣는 이유는 **복구 경로가 카탈로그를 읽기 전에 돌기 때문**입니다. 인덱스 키는 리틀엔디언 원본 그대로 저장되어 `memcmp` 순서가 논리 순서와 다르므로(§2.5), 삽입 위치를 정하려면 파트별 타입이 필요합니다. 서술자의 `storage_bytes`는 타입의 고정 폭과 일치해야 하며(`CHAR(N)`만 `2 + N`), 어긋나면 손상으로 판정합니다.
+
+    **멱등성**: 리프 엔트리는 `(key, RID)`로 전순서가 매겨진 집합이므로 `Insert`는 "이미 있으면 넣지 않음", `Delete`는 "없으면 지우지 않음"으로 정의되어 **그 자체로 멱등**합니다. 따라서 페이지 LSN 필드를 두지 않고도 Redo를 여러 번 재적용해도 결과가 같습니다. 한 페이지에 대한 수정은 항상 LSN 순서로만 일어나므로 디스크에 남은 페이지 이미지는 그 페이지 레코드열의 접두사 상태이고, Undo는 같은 적용기의 역연산(삽입↔삭제)으로 처리됩니다.
 - **체크섬 덮는 범위 (WAL Frame `crc32`)**:
-  프레임 헤더의 `crc32`는 **바로 뒤의 페이로드 전체(`lsn` 시작 바이트부터 레코드 페이로드 끝까지 `payload_len` bytes)** 를 검증합니다. 프레임 헤더 앞 4바이트(`payload_len`)는 재구동 시 타입별 길이 공식(`25 + 2*data_len` 또는 `25 + data_len`)과 범위 교차 검증으로 손상을 탐지합니다.
+  프레임 헤더의 `crc32`는 **바로 뒤의 페이로드 전체(`lsn` 시작 바이트부터 레코드 페이로드 끝까지 `payload_len` bytes)** 를 검증합니다. 프레임 헤더 앞 4바이트(`payload_len`)는 재구동 시 타입별 길이 공식(`25 + 2*data_len` 또는 `25 + data_len`)과 범위 교차 검증으로 손상을 탐지합니다. `BTreeLeafInsert` / `BTreeLeafDelete`는 추가로 페이로드 내부 길이 정합성(`data_len == 1 + 3 * n_parts + Σ storage_bytes + 6`)까지 검사합니다.
 - **참고 (데이터 페이지 내장 CRC)**: `TupleData` 및 `BTree*` 페이지 자체에는 별도 8KB 페이지 CRC가 없으며, 모든 페이지 수정이 `PageDelta` 프레임 CRC-32로 기록·검증됩니다.
 
 ---
@@ -281,11 +298,11 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
    - 파일 끝(EOF)에서 발생한 미완성 프레임(헤더 `< 8B` 또는 페이로드 미달 — 정상 크래시 중 찢긴 쓰기)은 직전 프레임 끝(`valid_bytes`)까지만 유효 로그로 채택하고 `std::filesystem::resize_file`로 테일을 조용히 절단(`truncated_corrupt_tail = true`)합니다.
    - 반대로 **완전한 프레임 뒤에 후속 바이트/프레임이 존재하는데도 중간 프레임에서 `payload_len` 범위 초과 또는 CRC-32 불일치가 발생한 경우**(`corrupt_interior_frame = true`)에는 후속 커밋 트랜잭션이 조용히 유실되는 것을 막기 위해 기본 설정(`DbConfig::allow_corrupt_wal_truncation == false`)에서 `ErrorCode::CorruptedData`로 오픈을 거부하고 오프셋·CRC·유실 위험 `txn_id` 목록을 반환합니다. (명시적으로 `allow_corrupt_wal_truncation = true`를 설정한 경우에만 경고 로그 출력 후 절단 복구)
 2. **Pass 1 — Analysis & 용량 확보**:
-   - 유효 레코드를 스캔하여 `CommitTxn`이 존재하는 `committed` 트랜잭션 집합을 구성하고, `PageDelta` / `PageInit`이 참조한 최대 `page_id + 1`만큼 `.cdb` 파일을 0-초기화 확장(`DiskManager::EnsurePageCapacity`)합니다.
+   - 유효 레코드를 스캔하여 `CommitTxn`이 존재하는 `committed` 트랜잭션 집합을 구성하고, `PageDelta` / `PageInit` / `BTreeLeafInsert` / `BTreeLeafDelete`가 참조한 최대 `page_id + 1`만큼 `.cdb` 파일을 0-초기화 확장(`DiskManager::EnsurePageCapacity`)합니다.
 3. **Pass 2 — Redo (순방향 LSN)**:
-   - 모든 `PageDelta` / `PageInit` / `FreePage` 레코드를 순방향으로 재적용합니다. (`free_pages` 추적 갱신 포함)
+   - 모든 `PageDelta` / `PageInit` / `FreePage` 레코드를 순방향으로 재적용합니다. (`free_pages` 추적 갱신 포함) `BTreeLeafInsert` / `BTreeLeafDelete`는 멱등 적용기로 재적용하며, 대상 페이지가 리프가 아니거나 `key_size`가 레코드와 다르면 조용히 넘기지 않고 `ErrorCode::CorruptedData`로 멈춥니다 — 넘기면 인덱스가 반쯤 적용된 상태로 열립니다.
 4. **Pass 3 — Undo (역방향 LSN)**:
-   - 전체 레코드를 역순으로 훑어 **`txn_id`가 `committed` 집합에 없는(`Uncommitted` / `Aborted`)** `PageDelta`의 `old_bytes`를 복원하고, 미커밋 `PageInit` 페이지는 프리 리스트 집합에 반환합니다. 이후 `DiskManager::RebuildFreeList`로 `free_page_head` 체인을 디스크에 재구성합니다.
+   - 전체 레코드를 역순으로 훑어 **`txn_id`가 `committed` 집합에 없는(`Uncommitted` / `Aborted`)** `PageDelta`의 `old_bytes`를 복원하고, 미커밋 `PageInit` 페이지는 프리 리스트 집합에 반환합니다. 미커밋 `BTreeLeafInsert` / `BTreeLeafDelete`는 역연산(삽입이었으면 삭제, 삭제였으면 삽입)으로 되돌립니다. 이후 `DiskManager::RebuildFreeList`로 `free_page_head` 체인을 디스크에 재구성합니다.
 5. **동기화 및 새 세션 시작**:
    - `disk.Sync()`로 `.cdb`를 디스크에 내리고, `FileHeaderPage::next_txn_id`가 `replay.max_txn_id + 1` 이상이 되도록 보정한 뒤, `.cdb.wal`을 초기 16B 헤더 상태로 리셋(`wal.Reset()`)합니다.
 

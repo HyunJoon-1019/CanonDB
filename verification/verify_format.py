@@ -55,7 +55,16 @@ WAL_TYPES = {
     5: "Checkpoint",
     6: "PageInit",
     7: "FreePage",
+    8: "BTreeLeafInsert",
+    9: "BTreeLeafDelete",
 }
+
+# Spec 2.5: 인덱스 키는 리틀엔디언 원본 그대로이므로 memcmp 순서가 논리
+# 순서와 다릅니다. 그래서 리프 논리 레코드는 파트별 타입을 함께 싣습니다.
+# 값은 타입 코드 -> 고정 폭. CHAR(8)만 2 + N 으로 가변입니다.
+KEY_PART_FIXED_WIDTH = {1: 4, 2: 8, 3: 8, 4: 8, 5: 1, 6: 8, 7: 16}
+MAX_INDEXABLE_KEY_BYTES = 256
+MAX_CHAR_LEN = 4000
 
 LOB_CHUNK_CAPACITY = 8172
 CATALOG_CHUNK_CAPACITY = 8172
@@ -826,6 +835,70 @@ def parse_free_list(raw: bytes, hdr: FileHeader, used_pages: Dict[int, str]) -> 
     return free_pages
 
 
+def parse_btree_leaf_payload(body: bytes, frame_pos: int, type_name: str) -> Dict[str, Any]:
+    """Spec 3.2 의 리프 논리 레코드 페이로드를 명세 글귀 그대로 다시 풉니다.
+
+    data_len == 1 + 3 * n_parts + key_size + 6 이어야 하고, 각 파트의
+    storage_bytes 는 타입의 고정 폭과 같아야 합니다 (CHAR 만 2 + N).
+    """
+    if len(body) < 1 + 3 + 6:
+        raise ValueError(f"{type_name} payload too short at offset {frame_pos}: {len(body)}B")
+    n_parts = body[0]
+    if n_parts == 0:
+        raise ValueError(f"{type_name} at offset {frame_pos} declares zero key parts")
+    desc_end = 1 + n_parts * 3
+    if len(body) < desc_end + 6:
+        raise ValueError(f"{type_name} at offset {frame_pos} truncated in part descriptors")
+
+    parts: List[Dict[str, int]] = []
+    key_size = 0
+    for i in range(n_parts):
+        off = 1 + i * 3
+        type_code = body[off]
+        storage_bytes = u16_le(body, off + 1)
+        if type_code in KEY_PART_FIXED_WIDTH:
+            if storage_bytes != KEY_PART_FIXED_WIDTH[type_code]:
+                raise ValueError(
+                    f"{type_name} at offset {frame_pos}: key part {i} type {type_code} "
+                    f"declares {storage_bytes}B, spec fixes it at "
+                    f"{KEY_PART_FIXED_WIDTH[type_code]}B"
+                )
+        elif type_code == 8:  # CHAR(N) -> 2 + N
+            if not (3 <= storage_bytes <= 2 + MAX_CHAR_LEN):
+                raise ValueError(
+                    f"{type_name} at offset {frame_pos}: CHAR key part {i} width {storage_bytes}B "
+                    f"outside 3..{2 + MAX_CHAR_LEN}"
+                )
+        else:
+            raise ValueError(
+                f"{type_name} at offset {frame_pos}: key part {i} has non-indexable "
+                f"type code {type_code}"
+            )
+        parts.append({"type": type_code, "storage_bytes": storage_bytes})
+        key_size += storage_bytes
+
+    if not (1 <= key_size <= MAX_INDEXABLE_KEY_BYTES):
+        raise ValueError(
+            f"{type_name} at offset {frame_pos}: key_size {key_size} outside "
+            f"1..{MAX_INDEXABLE_KEY_BYTES}"
+        )
+    expected = desc_end + key_size + 6
+    if len(body) != expected:
+        raise ValueError(
+            f"{type_name} at offset {frame_pos}: data_len {len(body)} != "
+            f"1 + 3*{n_parts} + {key_size} + 6 = {expected}"
+        )
+    key_bytes = body[desc_end : desc_end + key_size]
+    rid_page_id = u32_le(body, desc_end + key_size)
+    rid_slot_idx = u16_le(body, desc_end + key_size + 4)
+    return {
+        "key_parts": parts,
+        "key_size": key_size,
+        "key_hex": key_bytes.hex(),
+        "rid": {"page_id": rid_page_id, "slot_idx": rid_slot_idx},
+    }
+
+
 def parse_wal(wal_path: str) -> Dict[str, Any]:
     with open(wal_path, "rb") as f:
         data = f.read()
@@ -870,12 +943,21 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
 
         if rtype not in WAL_TYPES:
             raise ValueError(f"Unknown WAL record type {rtype} at offset {pos}")
+        leaf_entry: Optional[Dict[str, Any]] = None
         if rtype == 4:  # PageDelta
             if payload_len != 25 + 2 * data_len or offset + data_len > PAGE_SIZE:
                 raise ValueError(f"Invalid PageDelta lengths at offset {pos}")
         elif rtype == 6:  # PageInit
             if payload_len != 25 + data_len or offset + data_len > PAGE_SIZE:
                 raise ValueError(f"Invalid PageInit lengths at offset {pos}")
+        elif rtype in (8, 9):  # BTreeLeafInsert / BTreeLeafDelete
+            if payload_len != 25 + data_len:
+                raise ValueError(f"Invalid {WAL_TYPES[rtype]} lengths at offset {pos}")
+            if offset != 0:
+                raise ValueError(
+                    f"{WAL_TYPES[rtype]} at offset {pos} must leave offset unused, got {offset}"
+                )
+            leaf_entry = parse_btree_leaf_payload(payload[25 : 25 + data_len], pos, WAL_TYPES[rtype])
         else:
             if payload_len != 25 or data_len != 0:
                 raise ValueError(f"Invalid {WAL_TYPES[rtype]} lengths at offset {pos}")
@@ -887,6 +969,7 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
                 "type": WAL_TYPES[rtype],
                 "page_id": None if page_id == INVALID_PAGE_ID else page_id,
                 "offset": offset,
+                "leaf_entry": leaf_entry,
                 "data_len": data_len,
                 "crc32": stored_crc,
             }
@@ -1237,7 +1320,9 @@ def run_self_test(cli_path: str) -> None:
         if wal_parsed["frame_count"] == 0:
             raise AssertionError("Expected non-zero WAL frames during active uncommitted transaction checkpoint")
         types_seen = {fr["type"] for fr in wal_parsed["frames"]}
-        for required_wt in ("BeginTxn", "PageDelta", "PageInit"):
+        # BTreeLeafInsert 를 요구해 두면, 리프 삽입이 물리 델타로 되돌아가는
+        # 회귀를 이 검증기가 바로 잡습니다.
+        for required_wt in ("BeginTxn", "PageDelta", "PageInit", "BTreeLeafInsert"):
             if required_wt not in types_seen:
                 raise AssertionError(f"Expected {required_wt} in WAL, saw {types_seen}")
 
