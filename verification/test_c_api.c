@@ -152,9 +152,15 @@ int main(void) {
     /* Quoted identifier execution + Schema catalog C11 introspection */
     CHECK(canon_exec(db, "SELECT \"id\", \"label\" FROM \"blobs\" WHERE \"id\" = 7;", NULL) == CANON_OK);
 
+    CHECK(canon_exec(db, "CREATE VIEW v_c_metrics AS SELECT id, code FROM metrics;", NULL) == CANON_OK);
+
     canon_schema_t* schema = NULL;
     CHECK(canon_inspect_schema(db, &schema) == CANON_OK);
     CHECK(canon_schema_table_count(schema) == 2);
+    CHECK(canon_schema_view_count(schema) == 1);
+    canon_view_info_t vinfo;
+    CHECK(canon_schema_view_info(schema, 0, &vinfo) == CANON_OK);
+    CHECK(strcmp(vinfo.name, "v_c_metrics") == 0);
     CHECK(strcmp(canon_schema_table_name(schema, 0), "metrics") == 0);
     CHECK(canon_schema_column_count(schema, 0) == 6);
     canon_column_info_t col0;
@@ -167,6 +173,13 @@ int main(void) {
     canon_free_schema(schema);
 
     canon_close(db);
+
+    canon_db_t* ro_db = NULL;
+    char ro_err_buf[256] = {0};
+    CHECK(canon_open_ex(db_path, 64, 1, 1, 0, &ro_db, ro_err_buf, sizeof(ro_err_buf)) == CANON_OK);
+    CHECK(canon_exec(ro_db, "SELECT id FROM v_c_metrics;", NULL) == CANON_OK);
+    CHECK(canon_exec(ro_db, "INSERT INTO metrics VALUES (99, 'x', 0, true, 0, 'n');", NULL) != CANON_OK);
+    canon_close(ro_db);
 
     char wal_path[520];
     snprintf(wal_path, sizeof(wal_path), "%s.wal", db_path);

@@ -806,40 +806,66 @@ TEST(CanonSqlParserBomAndQuotesTest, StripsLeadingUtf8BomAndParsesQuotedIdentifi
     EXPECT_EQ(std::get<std::string>(res.Value().rows[0][1]), "bom-ok");
 }
 
-TEST(CanonOuterJoinRejectionTest, RejectsUnsupportedJoinTypesInsteadOfSilentlyTreatingThemAsInner) {
-    TempDb tmp("outer_join_reject");
+TEST(CanonOuterJoinRejectionTest, SupportsRightFullCrossJoinsAndRejectsMalformedOrNaturalJoins) {
+    TempDb tmp("outer_join_phase7");
     auto db = Database::Open(tmp.Path()).Value();
 
     ASSERT_TRUE(db->Execute("CREATE TABLE oj_a (id INT32 PRIMARY KEY, nm CHAR(8) NOT NULL);").IsOk());
     ASSERT_TRUE(db->Execute("CREATE TABLE oj_b (id INT32 PRIMARY KEY, aid INT32 NOT NULL);").IsOk());
-    // oj_a.id = 3 은 oj_b 에 짝이 없습니다. LEFT JOIN 이 INNER 로 처리되면
-    // 이 행이 조용히 사라지고 호출부는 알 수 없습니다.
     ASSERT_TRUE(db->Execute("INSERT INTO oj_a VALUES (1,'x'),(2,'y'),(3,'z');").IsOk());
-    ASSERT_TRUE(db->Execute("INSERT INTO oj_b VALUES (10,1),(11,1),(12,2);").IsOk());
+    ASSERT_TRUE(db->Execute("INSERT INTO oj_b VALUES (10,1),(11,1),(12,2),(13,99);").IsOk());
 
-    for (const char* sql : {
-             "SELECT oj_a.nm FROM oj_a LEFT JOIN oj_b ON oj_a.id = oj_b.aid;",
-             "SELECT oj_a.nm FROM oj_a LEFT OUTER JOIN oj_b ON oj_a.id = oj_b.aid;",
-             "SELECT oj_a.nm FROM oj_a RIGHT JOIN oj_b ON oj_a.id = oj_b.aid;",
-             "SELECT oj_a.nm FROM oj_a FULL OUTER JOIN oj_b ON oj_a.id = oj_b.aid;",
-             "SELECT oj_a.nm FROM oj_a CROSS JOIN oj_b ON oj_a.id = oj_b.aid;",
+    for (const char* bad_sql : {
              "SELECT oj_a.nm FROM oj_a NATURAL JOIN oj_b ON oj_a.id = oj_b.aid;",
-             // 조인된 테이블의 별칭 자리에서도 삼켜지지 않아야 합니다.
              "SELECT oj_a.nm FROM oj_a INNER JOIN oj_b LEFT ON oj_a.id = oj_b.aid;",
          }) {
-        auto res = db->Execute(sql);
-        ASSERT_TRUE(res.IsError()) << "조용히 통과했습니다: " << sql;
-        EXPECT_EQ(res.Code(), ErrorCode::SyntaxError) << sql;
-        EXPECT_NE(res.Error().find("only INNER JOIN is supported"), std::string::npos)
-            << "메시지가 미지원 사유를 설명하지 않습니다: " << res.Error();
+        auto res = db->Execute(bad_sql);
+        ASSERT_TRUE(res.IsError()) << "Unexpectedly succeeded: " << bad_sql;
+        EXPECT_EQ(res.Code(), ErrorCode::SyntaxError) << bad_sql;
     }
 
-    // 지원하는 INNER JOIN 은 그대로 동작해야 합니다 (짝이 맞는 3행).
+    // LEFT JOIN & LEFT OUTER JOIN (unmatched oj_a.id=3)
+    for (const char* lsql : {
+             "SELECT oj_a.id, oj_a.nm, oj_b.id FROM oj_a LEFT JOIN oj_b ON oj_a.id = oj_b.aid ORDER BY oj_a.id ASC;",
+             "SELECT oj_a.id, oj_a.nm, oj_b.id FROM oj_a LEFT OUTER JOIN oj_b ON oj_a.id = oj_b.aid ORDER BY oj_a.id ASC;",
+         }) {
+        auto lj = db->Execute(lsql);
+        ASSERT_TRUE(lj.IsOk()) << lj.Error();
+        ASSERT_EQ(lj.Value().rows.size(), 4u); // id=1 (2 rows), id=2 (1 row), id=3 (NULL)
+        EXPECT_EQ(std::get<int32_t>(lj.Value().rows[3][0]), 3);
+        EXPECT_EQ(std::get<std::string>(lj.Value().rows[3][1]), "z");
+        EXPECT_TRUE(IsNull(lj.Value().rows[3][2]));
+    }
+
+    // RIGHT JOIN preserves unmatched right row (oj_b.id=13, aid=99)
+    auto rj = db->Execute("SELECT oj_a.id, oj_b.id FROM oj_a RIGHT JOIN oj_b ON oj_a.id = oj_b.aid ORDER BY oj_b.id ASC;");
+    ASSERT_TRUE(rj.IsOk()) << rj.Error();
+    ASSERT_EQ(rj.Value().rows.size(), 4u);
+    EXPECT_TRUE(IsNull(rj.Value().rows[3][0]));
+    EXPECT_EQ(std::get<int32_t>(rj.Value().rows[3][1]), 13);
+
+    // FULL OUTER JOIN preserves BOTH unmatched left (id=3) AND unmatched right (id=13)
+    auto fj = db->Execute("SELECT oj_a.id, oj_b.id FROM oj_a FULL OUTER JOIN oj_b ON oj_a.id = oj_b.aid;");
+    ASSERT_TRUE(fj.IsOk()) << fj.Error();
+    ASSERT_EQ(fj.Value().rows.size(), 5u);
+
+    // CROSS JOIN produces 3 * 4 = 12 Cartesian product rows
+    auto cj = db->Execute("SELECT COUNT(*) FROM oj_a CROSS JOIN oj_b;");
+    ASSERT_TRUE(cj.IsOk()) << cj.Error();
+    EXPECT_EQ(std::get<int64_t>(cj.Value().rows[0][0]), 12);
+
+    // anti-join pattern: LEFT JOIN ... WHERE right.col IS NULL
+    auto anti = db->Execute("SELECT oj_a.id FROM oj_a LEFT JOIN oj_b ON oj_a.id = oj_b.aid WHERE oj_b.id IS NULL;");
+    ASSERT_TRUE(anti.IsOk()) << anti.Error();
+    ASSERT_EQ(anti.Value().rows.size(), 1u);
+    EXPECT_EQ(std::get<int32_t>(anti.Value().rows[0][0]), 3);
+
+    // INNER JOIN (3 matched rows)
     auto ok = db->Execute("SELECT oj_a.nm, oj_b.aid FROM oj_a INNER JOIN oj_b ON oj_a.id = oj_b.aid;");
     ASSERT_TRUE(ok.IsOk()) << ok.Error();
     EXPECT_EQ(ok.Value().rows.size(), 3u);
 
-    // LEFT 를 진짜 별칭으로 쓰려는 의도는 없더라도, 평범한 별칭은 계속 동작해야 합니다.
+    // Plain alias works normally
     auto alias_ok = db->Execute("SELECT t.nm FROM oj_a t WHERE t.id = 3;");
     ASSERT_TRUE(alias_ok.IsOk()) << alias_ok.Error();
     ASSERT_EQ(alias_ok.Value().rows.size(), 1u);
@@ -1439,6 +1465,313 @@ TEST(CanonPhase4FeaturesTest, CompositeIndexMetadataTruncateTableIndexIfExistsAn
 
     ro2.Value()->Close();
     ro1.Value()->Close();
+}
+
+TEST(CanonTrackASqlFeaturesTest, ForeignKeysArithmeticUInt64TablelessSelectAndAlterTable) {
+    TempDb tmp("track_a_sql");
+    {
+        auto db = Database::Open(tmp.Path()).Value();
+
+        // 1. Table-less SELECT & arithmetic precedence & unary neg & full-range UINT64
+        auto tl = db->Execute("SELECT 1 + 2 * 3 AS calc, -10 + 4 AS neg, 18446744073709551000 AS big_u, 'hello' AS greeting;");
+        ASSERT_TRUE(tl.IsOk()) << tl.Error();
+        ASSERT_EQ(tl.Value().rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(tl.Value().rows[0][0]), 7);
+        EXPECT_EQ(std::get<int64_t>(tl.Value().rows[0][1]), -6);
+        EXPECT_EQ(std::get<uint64_t>(tl.Value().rows[0][2]), 18446744073709551000ULL);
+        EXPECT_EQ(std::get<std::string>(tl.Value().rows[0][3]), "hello");
+
+        // 2. FOREIGN KEY parent & child (both inline REFERENCES and table-level FOREIGN KEY)
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE depts (dept_id INT64 PRIMARY KEY, name CHAR(16) NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE staff ("
+            " emp_id UINT64 PRIMARY KEY,"
+            " dept_id INT64 REFERENCES depts(dept_id),"
+            " mgr_id UINT64,"
+            " salary INT64 NOT NULL,"
+            " CONSTRAINT fk_staff_mgr FOREIGN KEY (mgr_id) REFERENCES staff(emp_id)"
+            ");").IsOk());
+        ASSERT_TRUE(db->Execute("CREATE INDEX idx_staff_dept ON staff(dept_id);").IsOk());
+
+        ASSERT_TRUE(db->Execute("INSERT INTO depts VALUES (1, 'Eng'), (2, 'Sales'), (3, 'EmptyDept');").IsOk());
+        ASSERT_TRUE(db->Execute("INSERT INTO staff VALUES (18446744073709551000, 1, NULL, 100);").IsOk());
+        ASSERT_TRUE(db->Execute("INSERT INTO staff VALUES (18446744073709551001, 1, 18446744073709551000, 80);").IsOk());
+        // Nullable FK allowed
+        ASSERT_TRUE(db->Execute("INSERT INTO staff VALUES (18446744073709551002, NULL, NULL, 60);").IsOk());
+
+        // Missing parent rejected
+        auto fk_bad = db->Execute("INSERT INTO staff VALUES (99, 999, NULL, 50);");
+        ASSERT_TRUE(fk_bad.IsError());
+        EXPECT_EQ(fk_bad.Code(), ErrorCode::ConstraintViolation);
+
+        // Cannot DELETE / DROP / TRUNCATE referenced parent while child exists
+        auto del_bad = db->Execute("DELETE FROM depts WHERE dept_id = 1;");
+        ASSERT_TRUE(del_bad.IsError());
+        EXPECT_EQ(del_bad.Code(), ErrorCode::ConstraintViolation);
+        EXPECT_TRUE(db->Execute("TRUNCATE TABLE depts;").IsError());
+        EXPECT_TRUE(db->Execute("DROP TABLE depts;").IsError());
+
+        // Deleting unreferenced parent dept_id = 2 works!
+        ASSERT_TRUE(db->Execute("DELETE FROM depts WHERE dept_id = 2;").IsOk());
+
+        // Computed projection & UPDATE arithmetic expression + parent key protection
+        ASSERT_TRUE(db->Execute("UPDATE staff SET salary = salary + 20 * 2 WHERE emp_id = 18446744073709551002;").IsOk());
+        auto up_chk = db->Execute("SELECT salary, salary % 7, salary / 10 FROM staff WHERE emp_id = 18446744073709551002;").Value();
+        ASSERT_EQ(up_chk.rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(up_chk.rows[0][0]), 100);
+        EXPECT_EQ(std::get<int64_t>(up_chk.rows[0][1]), 2);
+        EXPECT_EQ(std::get<int64_t>(up_chk.rows[0][2]), 10);
+
+        // Indexed LEFT JOIN (both depts left, dept 3 unmatched)
+        auto lj = db->Execute("SELECT d.dept_id, s.emp_id FROM depts d LEFT JOIN staff s ON d.dept_id = s.dept_id ORDER BY d.dept_id ASC;").Value();
+        ASSERT_EQ(lj.rows.size(), 3u);
+        EXPECT_EQ(std::get<int64_t>(lj.rows[2][0]), 3);
+        EXPECT_TRUE(IsNull(lj.rows[2][1]));
+
+        // 3. ALTER TABLE ADD COLUMN with DEFAULT + rebuilds indexes cleanly
+        ASSERT_TRUE(db->Execute("ALTER TABLE staff ADD COLUMN bonus FLOAT64 NOT NULL DEFAULT 12.5;").IsOk());
+        auto alt = db->Execute("SELECT emp_id, bonus FROM staff WHERE dept_id = 1 ORDER BY salary DESC;").Value();
+        ASSERT_EQ(alt.rows.size(), 2u);
+        EXPECT_DOUBLE_EQ(std::get<double>(alt.rows[0][1]), 12.5);
+
+        ASSERT_TRUE(db->Checkpoint().IsOk());
+        db->Close();
+    }
+
+    // Reopen checks catalog "FKEY" persistence & ALTER TABLE persistence
+    auto db2 = Database::Open(tmp.Path()).Value();
+    EXPECT_TRUE(db2->Execute("INSERT INTO staff VALUES (55, 777, NULL, 10, 1.0);").IsError());
+    auto sel = db2->Execute("SELECT emp_id, bonus FROM staff WHERE emp_id = 18446744073709551000;").Value();
+    ASSERT_EQ(sel.rows.size(), 1u);
+    EXPECT_EQ(std::get<uint64_t>(sel.rows[0][0]), 18446744073709551000ULL);
+    EXPECT_DOUBLE_EQ(std::get<double>(sel.rows[0][1]), 12.5);
+    db2->Close();
+}
+
+TEST(CanonTrackCEngineOptimizationsTest, GroupCommitFastFilterScanAndFuzzyCheckpoint) {
+    // 1. WAL Group Commit coalesces concurrent durable LogCommit calls into fewer OS syncs
+    {
+        const auto wpath = std::filesystem::temp_directory_path() /
+                           ("canondb_gc_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".wal");
+        {
+            auto wr = detail::WalManager::Open(wpath);
+            ASSERT_TRUE(wr.IsOk()) << wr.Error();
+            auto wm = std::move(wr).Value();
+
+            constexpr int kThreads = 8;
+            constexpr int kPerThread = 15;
+            std::atomic<uint64_t> next_tid{1};
+            std::vector<std::thread> ths;
+            for (int t = 0; t < kThreads; ++t) {
+                ths.emplace_back([&]() {
+                    for (int k = 0; k < kPerThread; ++k) {
+                        const uint64_t tid = next_tid.fetch_add(1, std::memory_order_relaxed);
+                        ASSERT_TRUE(wm.LogBegin(tid).IsOk());
+                        ASSERT_TRUE(wm.LogCommit(tid, true).IsOk());
+                    }
+                });
+            }
+            for (auto& th : ths) th.join();
+            const uint64_t total_commits = static_cast<uint64_t>(kThreads) * kPerThread;
+            const uint64_t syncs = wm.GroupCommitSyncCount();
+            EXPECT_GE(syncs, 1u);
+            EXPECT_LT(syncs, total_commits); // Batched across threads cleanly
+            EXPECT_GE(wm.SyncedLsn(), total_commits * 2u);
+            wm.Close();
+        }
+        std::error_code ec;
+        std::filesystem::remove(wpath, ec);
+    }
+
+    // 2. Fast Fixed-Stride Filter Scan correctness across NULLs & all scalar types + EXPLAIN label
+    TempDb tmp("track_c_opt");
+    {
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE items ("
+            " id INT64 PRIMARY KEY,"
+            " i32 INT32,"
+            " u64 UINT64,"
+            " flt FLOAT64,"
+            " flag BOOL NOT NULL"
+            ");").IsOk());
+
+        ASSERT_TRUE(db->Execute("INSERT INTO items VALUES (1, 10, 100, 1.5, true);").IsOk());
+        ASSERT_TRUE(db->Execute("INSERT INTO items VALUES (2, NULL, NULL, NULL, false);").IsOk());
+        ASSERT_TRUE(db->Execute("INSERT INTO items VALUES (3, 30, 18446744073709551000, 9.5, true);").IsOk());
+
+        auto exp = db->Execute("EXPLAIN SELECT id FROM items WHERE i32 >= 20 AND flag = true;").Value();
+        std::string plan;
+        for (const auto& r : exp.rows) plan += FormatValue(r[0]) + "\n";
+        EXPECT_NE(plan.find("FastFilterScan on items"), std::string::npos);
+
+        auto res = db->Execute("SELECT id, u64 FROM items WHERE i32 >= 20 AND flag = true AND flt > 5.0;").Value();
+        ASSERT_EQ(res.rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(res.rows[0][0]), 3);
+        EXPECT_EQ(std::get<uint64_t>(res.rows[0][1]), 18446744073709551000ULL);
+
+        // Fuzzy checkpoint inside open session + reopen verification
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        ASSERT_TRUE(db->Execute("CHECKPOINT;").IsOk());
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+        db->Close();
+    }
+
+    auto db2 = Database::Open(tmp.Path()).Value();
+    auto sel = db2->Execute("SELECT COUNT(*) FROM items WHERE flag = true;").Value();
+    ASSERT_EQ(sel.rows.size(), 1u);
+    EXPECT_EQ(std::get<int64_t>(sel.rows[0][0]), 2);
+    db2->Close();
+}
+
+TEST(CanonPhase7SqlAndStreamingTest, MultiWayJoinsCtesViewsUnionSubqueriesFunctionsConstraintsAndStreaming) {
+    TempDb tmp("phase7_full");
+    {
+        DbConfig cfg;
+        cfg.auto_checkpoint_wal_bytes = 64 * 1024;
+        auto db = Database::Open(tmp.Path(), cfg).Value();
+
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE depts ("
+            " dept_id INT32 PRIMARY KEY,"
+            " name CHAR(32) NOT NULL,"
+            " budget INT64 DEFAULT 100000 CHECK (budget >= 0)"
+            ");").IsOk());
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE emps ("
+            " emp_id INT32 PRIMARY KEY,"
+            " dept_id INT32 REFERENCES depts(dept_id) ON DELETE SET NULL,"
+            " full_name CHAR(32) NOT NULL,"
+            " role CHAR(16) DEFAULT 'ENGINEER',"
+            " salary INT64 NOT NULL,"
+            " CONSTRAINT chk_salary CHECK (salary >= 1000)"
+            ");").IsOk());
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE tasks ("
+            " task_id INT32 PRIMARY KEY,"
+            " emp_id INT32 NOT NULL REFERENCES emps(emp_id) ON DELETE CASCADE,"
+            " hours INT32 CHECK (hours > 0 OR hours IS NULL),"
+            " tag CHAR(16)"
+            ");").IsOk());
+
+        // CHECK constraint violations & NULL 3-valued CHECK pass
+        EXPECT_TRUE(db->Execute("INSERT INTO depts (dept_id, name, budget) VALUES (1, 'Eng', -5);").IsError());
+        EXPECT_TRUE(db->Execute("INSERT INTO depts (dept_id, name) VALUES (1, 'Core'), (2, 'Sales');").IsOk());
+        auto dsel = db->Execute("SELECT budget FROM depts WHERE dept_id = 1;").Value();
+        ASSERT_EQ(dsel.rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(dsel.rows[0][0]), 100000);
+
+        EXPECT_TRUE(db->Execute("INSERT INTO emps (emp_id, dept_id, full_name, salary) VALUES (10, 1, 'Alice', 500);").IsError());
+        ASSERT_TRUE(db->Execute("INSERT INTO emps (emp_id, dept_id, full_name, salary) VALUES "
+                                "(10, 1, '  Alice  ', 80000), "
+                                "(11, 1, 'Bob', 60000), "
+                                "(12, 2, 'Carol', 95000);").IsOk());
+        auto rrole = db->Execute("SELECT role FROM emps WHERE emp_id = 10;").Value();
+        EXPECT_EQ(std::get<std::string>(rrole.rows[0][0]), "ENGINEER");
+
+        ASSERT_TRUE(db->Execute("INSERT INTO tasks VALUES (100, 10, 5, 'core'), (101, 10, NULL, 'docs'), (102, 11, 3, 'bug');").IsOk());
+
+        // 3-way JOIN chain
+        auto j3 = db->Execute(
+            "SELECT d.name, e.emp_id, t.task_id FROM depts d "
+            "INNER JOIN emps e ON d.dept_id = e.dept_id "
+            "INNER JOIN tasks t ON e.emp_id = t.emp_id "
+            "ORDER BY t.task_id ASC;").Value();
+        ASSERT_EQ(j3.rows.size(), 3u);
+        EXPECT_EQ(std::get<int32_t>(j3.rows[0][2]), 100);
+        EXPECT_EQ(std::get<int32_t>(j3.rows[2][2]), 102);
+
+        // Correlated EXISTS, IN (SELECT ...), scalar subquery
+        auto sq1 = db->Execute(
+            "SELECT e.emp_id FROM emps e WHERE EXISTS (SELECT 1 FROM tasks t WHERE t.emp_id = e.emp_id) ORDER BY e.emp_id ASC;").Value();
+        ASSERT_EQ(sq1.rows.size(), 2u);
+        EXPECT_EQ(std::get<int32_t>(sq1.rows[0][0]), 10);
+        EXPECT_EQ(std::get<int32_t>(sq1.rows[1][0]), 11);
+
+        auto sq2 = db->Execute(
+            "SELECT emp_id, (SELECT COUNT(*) FROM tasks t WHERE t.emp_id = e.emp_id) AS cnt "
+            "FROM emps e WHERE emp_id NOT IN (SELECT emp_id FROM tasks WHERE hours IS NULL) "
+            "ORDER BY emp_id ASC;").Value();
+        ASSERT_EQ(sq2.rows.size(), 2u);
+        EXPECT_EQ(std::get<int32_t>(sq2.rows[0][0]), 11);
+        EXPECT_EQ(std::get<int64_t>(sq2.rows[0][1]), 1);
+
+        // CTE WITH + UNION ALL + Scalar Functions
+        auto cte_res = db->Execute(
+            "WITH hi_paid (id, nm, tier) AS ("
+            "  SELECT emp_id, UPPER(TRIM(full_name)), "
+            "    CASE WHEN salary >= 80000 THEN 'SENIOR' ELSE 'MID' END "
+            "  FROM emps WHERE salary >= 60000"
+            ") "
+            "SELECT id, SUBSTR(LOWER(nm), 1, 3) AS short_nm, CAST(id AS CHAR(8)) AS id_str, "
+            "  LENGTH(tier) AS tlen, COALESCE(NULL, 42) AS fallback "
+            "FROM hi_paid WHERE tier = 'SENIOR' "
+            "UNION ALL "
+            "SELECT 99, 'z', '99', 1, 42 "
+            "ORDER BY id ASC LIMIT 2;").Value();
+        ASSERT_EQ(cte_res.rows.size(), 2u);
+        EXPECT_EQ(std::get<int32_t>(cte_res.rows[0][0]), 10);
+        EXPECT_EQ(std::get<std::string>(cte_res.rows[0][1]), "ali");
+        EXPECT_EQ(std::get<std::string>(cte_res.rows[0][2]), "10");
+        EXPECT_EQ(std::get<int64_t>(cte_res.rows[0][3]), 6);
+        EXPECT_EQ(std::get<int64_t>(cte_res.rows[0][4]), 42);
+
+        // NOW() / CURRENT_TIMESTAMP tableless
+        auto now_res = db->Execute("SELECT NOW() AS ts1, CURRENT_TIMESTAMP AS ts2;").Value();
+        ASSERT_EQ(now_res.rows.size(), 1u);
+        EXPECT_TRUE(std::holds_alternative<Timestamp>(now_res.rows[0][0]));
+
+        // CREATE VIEW + DROP VIEW
+        ASSERT_TRUE(db->Execute("CREATE VIEW v_active_tasks AS SELECT task_id, emp_id FROM tasks WHERE tag = 'core';").IsOk());
+        auto vr = db->Execute("SELECT * FROM v_active_tasks;").Value();
+        ASSERT_EQ(vr.rows.size(), 1u);
+        EXPECT_EQ(std::get<int32_t>(vr.rows[0][0]), 100);
+
+        // Streaming expression aggregate SUM(salary + 100) + HAVING
+        auto agg = db->Execute("SELECT e.dept_id, SUM(e.salary + 100) AS total_s FROM emps e GROUP BY e.dept_id HAVING SUM(e.salary + 100) > 100000 ORDER BY e.dept_id ASC;").Value();
+        ASSERT_EQ(agg.rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(agg.rows[0][1]), 140200);
+
+        // ALTER TABLE RENAME COLUMN + DROP COLUMN
+        ASSERT_TRUE(db->Execute("ALTER TABLE depts ADD COLUMN code CHAR(8) DEFAULT 'DFLT';").IsOk());
+        ASSERT_TRUE(db->Execute("ALTER TABLE depts RENAME COLUMN code TO dept_code;").IsOk());
+        auto rnm = db->Execute("SELECT dept_code FROM depts WHERE dept_id = 1;").Value();
+        EXPECT_EQ(std::get<std::string>(rnm.rows[0][0]), "DFLT");
+        ASSERT_TRUE(db->Execute("ALTER TABLE depts DROP COLUMN dept_code;").IsOk());
+
+        // ON DELETE SET NULL
+        ASSERT_TRUE(db->Execute("DELETE FROM depts WHERE dept_id = 1;").IsOk());
+        auto e_null = db->Execute("SELECT COUNT(*) FROM emps WHERE dept_id IS NULL;").Value();
+        EXPECT_EQ(std::get<int64_t>(e_null.rows[0][0]), 2);
+
+        // ON DELETE CASCADE
+        ASSERT_TRUE(db->Execute("DELETE FROM emps WHERE emp_id = 10;").IsOk());
+        auto t_cnt = db->Execute("SELECT COUNT(*) FROM tasks;").Value();
+        EXPECT_EQ(std::get<int64_t>(t_cnt.rows[0][0]), 1);
+
+        // EXPLAIN TopNSort
+        auto exp = db->Execute("EXPLAIN SELECT emp_id, salary FROM emps ORDER BY salary DESC LIMIT 1;").Value();
+        std::string plan;
+        for (const auto& r : exp.rows) plan += FormatValue(r[0]) + "\n";
+        EXPECT_NE(plan.find("TopNSort"), std::string::npos);
+
+        // Trigger auto-checkpoint WAL threshold cleanly
+        for (int i = 0; i < 60; ++i) {
+            ASSERT_TRUE(db->Execute("UPDATE emps SET salary = salary + 1 WHERE emp_id = 12;").IsOk());
+        }
+        db->Close();
+    }
+
+    {
+        auto db2 = Database::Open(tmp.Path()).Value();
+        auto schema = DatabaseInspector::InspectSchema(*db2).Value();
+        ASSERT_EQ(schema.views.size(), 1u);
+        EXPECT_EQ(schema.views[0].name, "v_active_tasks");
+        EXPECT_TRUE(db2->Execute("INSERT INTO depts (dept_id, name, budget) VALUES (9, 'Bad', -1);").IsError());
+        ASSERT_TRUE(db2->Execute("DROP VIEW v_active_tasks;").IsOk());
+        db2->Close();
+    }
 }
 
 TEST(CanonBTreeLogicalWalTest, LeafOpsLogLogicalRecordsAndSurviveRedoUndoRollback) {

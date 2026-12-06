@@ -88,6 +88,15 @@ typedef struct canon_stats_t {
 /* ── Connection & Legacy Convenience API ────────────────────────────────────── */
 
 CANON_API canon_db_t* canon_open(const char* db_path, size_t buffer_pool_pages, int sync_wal_on_commit);
+CANON_API canon_status_t canon_open_ex(
+    const char* db_path,
+    size_t buffer_pool_pages,
+    int sync_wal_on_commit,
+    int read_only,
+    int allow_corrupt_wal_truncation,
+    canon_db_t** out_db,
+    char* err_buf,
+    size_t err_buf_len);
 CANON_API void canon_close(canon_db_t* db);
 
 CANON_API canon_status_t canon_exec(canon_db_t* db, const char* sql, canon_result_t** out_result);
@@ -167,6 +176,20 @@ typedef struct canon_index_info_t {
     int is_unique;
 } canon_index_info_t;
 
+typedef struct canon_foreign_key_info_t {
+    const char* name;
+    const char* table_name;
+    const char* column_name;
+    const char* ref_table_name;
+    const char* ref_column_name;
+    int on_delete; /* 0=RESTRICT, 1=CASCADE, 2=SET NULL */
+} canon_foreign_key_info_t;
+
+typedef struct canon_view_info_t {
+    const char* name;
+    const char* select_sql;
+} canon_view_info_t;
+
 CANON_API canon_status_t canon_inspect_schema(canon_db_t* db, canon_schema_t** out_schema);
 CANON_API void canon_free_schema(canon_schema_t* schema);
 CANON_API size_t canon_schema_table_count(const canon_schema_t* schema);
@@ -183,6 +206,17 @@ CANON_API canon_status_t canon_schema_index_info(
     const canon_schema_t* schema,
     size_t index_idx,
     canon_index_info_t* out_info);
+CANON_API size_t canon_schema_fk_count(const canon_schema_t* schema, size_t table_idx);
+CANON_API canon_status_t canon_schema_fk_info(
+    const canon_schema_t* schema,
+    size_t table_idx,
+    size_t fk_idx,
+    canon_foreign_key_info_t* out_info);
+CANON_API size_t canon_schema_view_count(const canon_schema_t* schema);
+CANON_API canon_status_t canon_schema_view_info(
+    const canon_schema_t* schema,
+    size_t view_idx,
+    canon_view_info_t* out_info);
 
 #ifdef __cplusplus
 }

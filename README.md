@@ -12,12 +12,13 @@
 8KB 페이지, MVCC 스냅샷 격리, ARIES WAL 복구, B+Tree 인덱스를 바닥부터 직접 설계한 단일 파일 데이터베이스입니다. 모든 컬럼이 **고정 폭**이라는 제약을 끝까지 유지해, 슬롯 주소를 산술 한 번으로 구합니다.
 
 ```
-공개 헤더      4개     781줄
-내부 헤더     11개   1,282줄      ← 비공개
-구현부        12개  10,578줄      ← 비공개
-검증 테스트    3개   1,738줄      ← ctest 28 케이스, Debug · Release 전부 통과
-독립 검증기    1개   1,295줄      ← 명세만 근거로 .cdb/.cdb.wal 를 파싱
+공개 헤더      4개     851줄
+내부 헤더     11개   1,495줄      ← 비공개
+구현부        12개  15,745줄      ← 비공개
+검증 테스트    3개   2,278줄      ← ctest 31 케이스, Debug · Release 전부 통과
+독립 검증기    1개   1,428줄      ← 명세만 근거로 .cdb/.cdb.wal 를 파싱
 드라이버      4종                  Python (DB-API 2.0) · Node · JDBC 4.2 · ODBC 3.8
+원격 접속                          canondb_server (TCP · 토큰 인증 · 읽기 전용 모드)
 ```
 
 ---
@@ -77,6 +78,12 @@ struct LobRef {
 전체 20회 UPDATE 후    : 632 KB
 VACUUM 후              :  56 KB   ← 슬롯 4,000 · 튜플 페이지 68 · 인덱스 페이지 8 회수, 72페이지 절단
 ```
+
+**SQL 범위** — DDL 은 `FOREIGN KEY`(`ON DELETE CASCADE` · `SET NULL`), 컬럼 `DEFAULT`, `CHECK` 제약, `CREATE VIEW`, `ALTER TABLE ADD` · `DROP` · `RENAME COLUMN` 까지 다룹니다. 질의는 `INNER` · `LEFT` · `RIGHT` · `FULL OUTER` · `CROSS JOIN` 과 세 테이블 이상 연쇄, CTE(`WITH`), `UNION ALL`, 스칼라 서브쿼리와 `IN` · `EXISTS`, `CASE WHEN`, 산술식, `UPPER` · `SUBSTR` · `CAST` · `COALESCE` 같은 스칼라 함수를 지원합니다. 전체 목록은 [명세 §7.1](docs/SPECIFICATION.md) 에 있습니다.
+
+고정 폭 제약은 여기서도 값을 치릅니다. `row_stride` 가 테이블마다 하나로 고정되므로 `ALTER TABLE` 은 제자리 변경이 불가능하고, 테이블을 새 페이지 체인으로 전부 재작성합니다. 행 수에 비례하는 비용이고, 바뀐 `row_stride` 가 8KB 슬롯 페이지 한도를 넘으면 거부합니다.
+
+명세에는 **테스트로 고정되지 않은 문법은 지원 범위로 적지 않는다**는 규약을 걸어 두었습니다. 그래서 파서가 받아들이더라도 테스트가 없으면 올리지 않습니다 — 지금 그런 것은 중복을 제거하는 평문 `UNION` 과 스칼라 함수 `ABS` · `IFNULL` · `NULLIF` 입니다. 문서가 구현보다 앞서 나가지 않게 하려는 장치입니다.
 
 **순수 C11 ABI** — [`canon_c.h`](include/canondb/canon_c.h) 는 공개 함수 전부 핸들 기반이고 C++ 예외가 경계를 넘지 않습니다. CI 가 매 푸시마다 이 헤더를 **진짜 C11 로 컴파일해** 계약이 깨지지 않았는지 검사합니다. Python · Node · JDBC · ODBC 드라이버가 모두 이 한 겹 위에 붙어 있습니다.
 
@@ -219,7 +226,7 @@ JDBC 드라이버는 순수 C11 ABI 위에 JNI 로 얹혀 있습니다. 그래�
 
 | 파일 | 내용 |
 |---|---|
-| [verification/test_canondb.cpp](verification/test_canondb.cpp) | 타입 거부, B+Tree 다단 분할, MVCC 격리, ARIES 복구, LOB 무결성, VACUUM 회수, BOM 처리, 스레드 스트레스, SQL 확장, 바이트 리포트 회귀 |
+| [verification/test_canondb.cpp](verification/test_canondb.cpp) | 타입 거부, B+Tree 다단 분할, MVCC 격리, ARIES 복구, LOB 무결성, VACUUM 회수, BOM 처리, 스레드 스트레스, 외래 키와 `ALTER TABLE`, 외부 조인과 `NATURAL JOIN` 거부, CTE · 뷰 · `UNION ALL` · 서브쿼리, 그룹 커밋과 퍼지 체크포인트, 논리 WAL 레코드, 바이트 리포트 회귀 |
 | [verification/test_c_api.c](verification/test_c_api.c) | 순수 C 로 작성한 C ABI 계약 검증 |
 | [verification/test_crash_injection.cpp](verification/test_crash_injection.cpp) | 지정 지점에서 프로세스를 죽이고 복구 불변식을 확인하는 결함 주입 |
 | [verification/verify_format.py](verification/verify_format.py) | 명세만 근거로 `.cdb` · `.cdb.wal` 를 파싱하는 독립 검증기 |
@@ -232,7 +239,7 @@ JDBC 드라이버는 순수 C11 ABI 위에 JNI 로 얹혀 있습니다. 그래�
 
 네 번째는 성능 쪽에서 나왔습니다. SQLite 기준선을 두고 나서야 B+Tree 리프 삽입이 바뀐 바이트 구간을 전·후 이미지로 적어 **행당 23 KB** 를 쌓고 있다는 게 보였습니다([성능](#성능--sqlite-를-기준선으로-두기)). 리프 연산을 논리 레코드로 바꿔 행당 ~675 B 로 줄였고, `CanonBTreeLogicalWalTest` 가 행당 WAL 상한 · 커밋 레코드 redo · 같은 WAL 재적용 멱등성 · 미커밋 레코드 크래시 undo · 프로세스 내 롤백 · 복합 키와 `CHAR` 파트 · 삭제 경로를 걸고 있습니다. 세 건은 바이트 단위 명세가, 이 한 건은 외부 기준선이 잡아낸 셈입니다.
 
-CI 는 `windows-latest` · `ubuntu-latest` · `macos-latest` 에서 Debug · Release 로 빌드하고 ctest 28 케이스를 돌립니다. Release 에서는 벤치마크와 Python 드라이버 테스트를, 별도 잡에서 Clang ThreadSanitizer 빌드를 추가로 실행합니다. **이 공개 저장소에는 구현부가 없어 위 테스트가 빌드되지 않습니다** — 설계와 검증 범위를 보여주기 위해 함께 올려두었습니다.
+CI 는 `windows-latest` · `ubuntu-latest` · `macos-latest` 에서 Debug · Release 로 빌드하고 ctest 31 케이스를 돌립니다. Release 에서는 벤치마크와 Python · Node 드라이버 테스트를, Windows Release 에서는 JDBC 네이티브 JAR 빌드와 JDBC 테스트를, 별도 잡에서 Clang ThreadSanitizer 빌드를 추가로 실행합니다. Node 드라이버 테스트는 `canondb_server` 를 띄워 TCP 로 붙어 엄격 타입 거부 · 트랜잭션 · 파라미터 바인딩 · LOB 왕복 · 토큰 인증 · 읽기 전용 거부를 세 플랫폼 모두에서 확인합니다. **이 공개 저장소에는 구현부가 없어 위 테스트가 빌드되지 않습니다** — 설계와 검증 범위를 보여주기 위해 함께 올려두었습니다.
 
 ---
 

@@ -51,11 +51,17 @@ struct InspectedTableInfo {
     uint64_t total_slots_capacity = 0;
 };
 
+struct InspectedViewInfo {
+    std::string name;
+    std::string select_sql;
+};
+
 struct InspectedSchema {
     uint32_t next_table_id = 1;
     uint32_t next_index_id = 1;
     std::vector<InspectedTableInfo> tables;
     std::vector<InspectedIndexInfo> indexes;
+    std::vector<InspectedViewInfo> views;
     std::vector<uint64_t> active_txn_ids;
 };
 

@@ -385,14 +385,32 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 
 > **문법–테스트 동기화 규약**: 본 절에 기재된 모든 문법·연산자·유지보수 명령은 `tests/test_canondb.cpp` 및 `tools/verify_format.py` 에 대응 테스트가 존재해야 하며, 반대로 테스트로 고정되지 않은 문법은 본 절에 추가하지 않습니다.
 
-- **DDL**: `CREATE TABLE [IF NOT EXISTS] <tbl> (<col> <TYPE> [NOT NULL] [PRIMARY KEY] [UNIQUE], ...)`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <idx> ON <tbl> (<col1>[, <col2>...])` (`sum(storage_bytes) <= 256`), `DROP TABLE [IF EXISTS] <tbl>`, `DROP INDEX [IF EXISTS] <idx>`, `TRUNCATE [TABLE] <tbl>`
+- **DDL**
+  - `CREATE TABLE [IF NOT EXISTS] <tbl> (<col_def>, ... [, <table_constraint>])`
+    - `<col_def>` = `<col> <TYPE> [NOT NULL] [PRIMARY KEY] [UNIQUE] [DEFAULT <lit>] [REFERENCES <tbl2>(<col2>) [ON DELETE {CASCADE | SET NULL}]] [CHECK (<pred>)]`
+    - `<table_constraint>` = `[CONSTRAINT <name>] CHECK (<pred>)`
+    - `ON DELETE` 를 생략하면 `RESTRICT` 입니다. `ON UPDATE` 는 지원하지 않습니다.
+  - `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <idx> ON <tbl> (<col1>[, <col2>...])` (`sum(storage_bytes) <= 256`)
+  - `CREATE VIEW <view> AS <SELECT ...>`
+  - `ALTER TABLE <tbl> ADD COLUMN <col> <TYPE> [NOT NULL] [DEFAULT <lit>]`, `ALTER TABLE <tbl> DROP COLUMN <col>`, `ALTER TABLE <tbl> RENAME COLUMN <old> TO <new>`
+  - `DROP TABLE [IF EXISTS] <tbl>`, `DROP INDEX [IF EXISTS] <idx>`, `DROP VIEW <view>` (`IF EXISTS` 미지원), `TRUNCATE [TABLE] <tbl>`
 - **유지보수**: `VACUUM`, `CHECKPOINT`
-- **DML**: `INSERT INTO <tbl> [(cols...)] VALUES (...), ...`, `UPDATE <tbl> SET col = lit, ... [WHERE ...]`, `DELETE FROM <tbl> [WHERE ...]`
-- **질의**: `SELECT [DISTINCT] [* | cols | AGG(...) [AS alias]] FROM <tbl> [alias] [INNER JOIN <tbl2> [alias2] ON <cond>] [WHERE <pred>] [GROUP BY <cols>] [HAVING <pred>] [ORDER BY <col1> [ASC|DESC], ...] [LIMIT <n>] [OFFSET <m>]`, `EXPLAIN <SELECT ...>`
-  - 지원 집계 함수: `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)` (`SELECT` 및 `HAVING` 지원)
-  - 지원 연산자: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `[NOT] BETWEEN ... AND ...`, `[NOT] IN (<lit>, ...)`, `[NOT] LIKE <pattern>` (`%`, `_` UTF-8 지원, `'x%'` 접두 인덱스 범위 최적화), `AND`, `OR`, `NOT`, `IS [NOT] NULL`
-  - **조인은 `INNER JOIN` 만 지원합니다.** `LEFT` · `RIGHT` · `FULL` · `OUTER` · `CROSS` · `NATURAL` 은 파서가 `SyntaxError`(`Unsupported JOIN type '...': only INNER JOIN is supported`)로 **거부**합니다. 과거에는 `FROM a LEFT JOIN b` 의 `LEFT` 가 테이블 별칭으로 삼켜져 조용히 `INNER JOIN` 으로 처리되었고, 짝 없는 왼쪽 행이 결과에서 사라져도 호출부가 알 수 없었습니다.
+- **DML**: `INSERT INTO <tbl> [(cols...)] VALUES (...), ...`, `UPDATE <tbl> SET col = <expr>, ... [WHERE <pred>]`, `DELETE FROM <tbl> [WHERE <pred>]`
+- **질의**: `[WITH <name> [(cols...)] AS (<SELECT ...>) [, ...]] SELECT [DISTINCT] <item>, ... [FROM <tbl> [alias] [<join> ...]] [WHERE <pred>] [GROUP BY <cols>] [HAVING <pred>] [UNION ALL SELECT ...] [ORDER BY <col1> [ASC|DESC], ...] [LIMIT <n>] [OFFSET <m>]`, `EXPLAIN <SELECT ...>`
+  - `FROM` 절은 생략할 수 있습니다 (`SELECT 1 + 2 * 3 AS calc`).
+  - **조인**: `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`, `FULL OUTER JOIN`, `CROSS JOIN`. 세 개 이상의 테이블을 연쇄할 수 있습니다. `NATURAL JOIN` 과 잘못 놓인 조인 수식어(`INNER JOIN b LEFT ON ...`)는 `SyntaxError` 로 **거부**합니다.
+  - **집계 함수**: `COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`. 인자에 산술식을 쓸 수 있습니다(`SUM(e.salary + 100)`). `SELECT` 와 `HAVING` 양쪽에서 지원합니다.
+  - **산술**: `+`, `-`, `*`, `/`, `%`, 단항 `-`. `SELECT` 항목, `WHERE`, `HAVING`, `UPDATE SET`, 집계 인자에서 쓸 수 있습니다.
+  - **스칼라 함수**: `UPPER`, `LOWER`, `TRIM`, `SUBSTR(s, start, len)`, `LENGTH`, `CAST(<expr> AS <TYPE>)`, `COALESCE`, `NOW()`, `CURRENT_TIMESTAMP`
+  - **조건식**: `CASE WHEN <pred> THEN <expr> [WHEN ...] [ELSE <expr>] END`
+  - **서브쿼리**: `SELECT` 항목의 스칼라 서브쿼리, `[NOT] IN (<SELECT ...>)`, `[NOT] EXISTS (<SELECT ...>)`
+  - **비교·논리 연산자**: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `[NOT] BETWEEN ... AND ...`, `[NOT] IN (<lit>, ...)`, `[NOT] LIKE <pattern>` (`%`, `_` UTF-8 지원, `'x%'` 접두 인덱스 범위 최적화), `AND`, `OR`, `NOT`, `IS [NOT] NULL`
+  - `GROUP BY` 와 `ORDER BY` 의 컬럼에는 `t.col` 처럼 테이블 수식어를 붙일 수 있습니다.
 - **트랜잭션 제어**: `BEGIN [TRANSACTION]`, `COMMIT`, `ROLLBACK`
+
+**외부 조인의 이력**: 한때 `FROM a LEFT JOIN b` 의 `LEFT` 가 테이블 별칭으로 삼켜져 조용히 `INNER JOIN` 으로 처리되었습니다. 짝 없는 왼쪽 행이 결과에서 사라져도 호출부가 알 수 없었습니다. 지금은 외부 조인을 실제로 구현했고, 별칭으로 삼켜지는 경로는 `CanonOuterJoinRejectionTest` 가 잘못 놓인 수식어를 거부하는 것으로 막고 있습니다.
+
+**파서가 받지만 본 절에 올리지 않은 것**: 위 동기화 규약에 따라, 테스트로 고정되지 않은 문법은 지원 범위로 기재하지 않습니다. 현재 그런 것은 중복을 제거하는 평문 `UNION`(`ALL` 없는 형태)과 스칼라 함수 `ABS`·`IFNULL`·`NULLIF` 입니다. 테스트가 붙으면 본 절로 올립니다.
 
 ### 7.2 표준 상태/에러 코드 (`ErrorCode` / `canon_status_t`)
 
@@ -423,4 +441,4 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 1. **Page 0 메타 갱신**: `FileHeaderPage`의 `page_count`, `next_txn_id`, `catalog_page_id` 업데이트는 WAL 델타가 아닌 Page 0 직접 쓰기(`DiskManager::UpdateHeader`)로 처리됩니다.
 2. **죽은 튜플 슬롯 & 미사용 페이지 회수 (`Free List` / `VACUUM` / `Shrink`)**: `ROLLBACK`, `UPDATE`/`DELETE` 커밋(활성 스냅샷 경과 시), `DROP TABLE`/`DROP INDEX` 시 만료된 LOB/테이블/인덱스 페이지는 `FileHeaderPage::free_page_head` 단방향 프리 리스트로 반환됩니다. `VACUUM;` 또는 `Checkpoint()` 수행 시 `SafeVacuumHorizon()`을 기준으로 만료된 죽은 튜플 슬롯의 인덱스 엔트리를 먼저 제거(B+Tree 병합 및 빈 루트/리프 회수 포함)하고 점유 비트를 해제해 이후 `INSERT`가 빈 슬롯을 즉시 재사용하며, 모든 슬롯이 빈 `TupleData` 페이지는 체인에서 분리해 프리 리스트로 반환하고 말미의 연속된 `Free` 페이지를 `DiskManager::ShrinkTrailingFreePages`로 물리 절단합니다. (`TupleData` 페이지 간 슬롯 이동 컴팩션 대신 고정 스트라이드 비트맵 제자리 재사용 방식을 사용합니다.)
 3. **인덱스 엔트리 수명주기**: 일반 `DELETE`/`UPDATE`는 MVCC 스냅샷 가시성 보호를 위해 힙 튜플의 `xmax`만 갱신하고 인덱스 엔트리를 즉시 지우지 않으며, `VACUUM;` 또는 `Checkpoint()` 시 `SafeVacuumHorizon()`을 지난 죽은 버전들의 인덱스 엔트리를 일괄 제거하고 `BTreeIndex::Remove`가 형제 노드 병합/재분배 및 빈 리프·루트 회수를 수행합니다. (`DROP TABLE`/`DROP INDEX` 시에는 해당 B+Tree 페이지 전체가 프리 리스트로 회수됩니다.)
-4. **고정 스키마 무결성 우선**: `ALTER TABLE` 동적 스키마 변경은 설계 철학상 의도적으로 제외되어 있습니다. (`CLOB`/`BLOB` 대용량은 20B 고정 `LobRef` 간접 포인터로 8KB `LobData` 체인에 저장하여 `TupleData`의 고정 스트라이드를 유지합니다.)
+4. **고정 폭 불변식과 `ALTER TABLE` 의 비용**: 모든 컬럼이 고정 폭이라는 불변식은 그대로입니다. 그래서 `ALTER TABLE ADD / DROP / RENAME COLUMN` 은 `row_stride` 가 바뀌는 제자리 변경을 할 수 없고, 테이블을 **새 페이지 체인으로 전부 재작성**하는 방식으로 처리합니다(인덱스를 비운 뒤 다시 채우고 카탈로그를 한 번 저장합니다). 비용이 행 수에 비례하므로 대용량 테이블에서는 가벼운 연산이 아니며, 변경 후 `row_stride` 가 슬롯 페이지 한도를 넘으면 `Row width after ALTER TABLE exceeds 8KB slotted-page limit` 로 거부합니다. (`CLOB`/`BLOB` 대용량은 20B 고정 `LobRef` 간접 포인터로 8KB `LobData` 체인에 저장하여 `TupleData` 의 고정 스트라이드를 유지합니다.)

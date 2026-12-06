@@ -188,12 +188,41 @@ struct ColumnDef {
     bool not_null = false;
     bool primary_key = false;
     bool unique = false;
+    std::string default_expr_sql;
+};
+
+enum class FkOnDelete : uint8_t {
+    Restrict = 0,
+    Cascade = 1,
+    SetNull = 2
+};
+
+struct ForeignKeyDef {
+    std::string name;
+    uint16_t col_idx = 0;
+    uint32_t ref_table_id = 0;
+    uint16_t ref_col_idx = 0;
+    std::string ref_table_name;
+    std::string ref_col_name;
+    FkOnDelete on_delete = FkOnDelete::Restrict;
+};
+
+struct CheckConstraintDef {
+    std::string name;
+    std::string expr_sql;
+};
+
+struct ViewDef {
+    std::string name;
+    std::string select_sql;
 };
 
 struct TableSchema {
     uint32_t table_id = 0;
     std::string name;
     std::vector<ColumnDef> columns;
+    std::vector<ForeignKeyDef> foreign_keys;
+    std::vector<CheckConstraintDef> checks;
     uint16_t null_bitmap_bytes = 0;
     uint16_t payload_bytes = 0;
     uint16_t row_stride = 0; // 24 (MVCC header) + null_bitmap_bytes + payload_bytes
@@ -236,6 +265,7 @@ struct DbConfig {
     bool enable_prefetch = true;
     bool allow_corrupt_wal_truncation = false;
     bool read_only = false;
+    uint64_t auto_checkpoint_wal_bytes = 4ull * 1024ull * 1024ull;
 };
 
 struct DbStats {
