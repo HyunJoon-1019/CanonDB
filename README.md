@@ -15,7 +15,7 @@
 공개 헤더      4개     851줄
 내부 헤더     11개   1,495줄      ← 비공개
 구현부        12개  15,745줄      ← 비공개
-검증 테스트    3개   2,278줄      ← ctest 31 케이스, Debug · Release 전부 통과
+검증 테스트    3개   2,362줄      ← ctest 32 케이스, Debug · Release 전부 통과
 독립 검증기    1개   1,428줄      ← 명세만 근거로 .cdb/.cdb.wal 를 파싱
 드라이버      4종                  Python (DB-API 2.0) · Node · JDBC 4.2 · ODBC 3.8
 원격 접속                          canondb_server (TCP · 토큰 인증 · 읽기 전용 모드)
@@ -209,6 +209,22 @@ JDBC 드라이버는 순수 C11 ABI 위에 JNI 로 얹혀 있습니다. 그래�
 
 읽기 수치는 그대로입니다 — 쓰기 경로만 바뀌었으니 당연합니다. 레코드 길이 공식과 페이로드 레이아웃, 멱등성 근거는 [명세 3.2](docs/SPECIFICATION.md) 에 적었고, [명세만 읽고 쓴 독립 검증기](verification/verify_format.py)가 같은 공식을 따로 재현해 대조합니다. 자체 검사가 `BTreeLeafInsert` 의 등장을 요구하므로 물리 로깅으로 되돌아가면 바로 깨집니다.
 
+### 남은 10배를 조각으로 자르기
+
+리프 로깅을 고친 뒤 남은 10배는 추측으로 두지 않고, 한 번에 한 가지씩 빼면서(인덱스, 문장당 행 수, 커밋 동기화) 각 조각의 비용을 차이로 뽑는 삭감 벤치마크를 따로 만들었습니다. 저장 경로 바닥 44% · 인덱스 유지 38% · 문장당 파싱 17% 로 갈리고, WAL 쪽은 레코드 종류별로 행당 바이트까지 나옵니다.
+
+그 표를 보고 가장 큰 WAL 항목을 하나 걷어냈습니다. 카탈로그 페이지를 저장할 때마다 8KB 를 통째로, 그것도 전·후 이미지 둘 다 `PageDelta` 에 실어서 레코드 하나가 16,417 B 였습니다. 테이블이 힙 페이지를 하나 얻을 때마다 불리는 함수라 21,000행 적재에서 128번 불렸고, 그 128번이 전부 같은 페이지 하나를 향했습니다. 실제로 달라지는 건 그 안의 32비트 정수 몇 개입니다. B+Tree 노드가 이미 쓰던 방식 — 전·후 이미지를 양쪽에서 좁혀 들어가 다른 구간만 적기 — 를 가져다 쓰고 `RecordUndo` 의 구간도 같이 좁혔습니다.
+
+| | 전 | 후 |
+|---|---:|---:|
+| 카탈로그 `PageDelta` 레코드 하나 | 16,417 B | **평균 83 B** |
+| 행당 WAL — 인덱스 없음 | 428 B | **328 B** |
+| 행당 WAL — PK + 보조 인덱스 | 698 B | **596 B** |
+
+`PageDelta` 가 이미 가지고 있는 `offset` 과 `data_len` 을 제대로 쓴 것뿐이라 **WAL 형식은 바뀌지 않았고**, 그래서 명세도 독립 검증기도 손대지 않았습니다. 되돌아가는 것은 `CanonCatalogWalTest` 가 막습니다 — 카탈로그 페이지를 가리키는 `PageDelta` 가 여러 번 적혔는지 보고 그중 가장 넓은 것에 상한을 둡니다. 고치기 전 코드로 돌리면 "가장 넓은 구간 8192 B" 로 실패하고, 고친 코드로는 91 B 로 통과합니다. 같은 테스트가 롤백과 재시작 후 복구도 함께 보는데, 좁힌 전 이미지가 제대로 돌아가는지가 이 변경의 유일한 위험한 곳이기 때문입니다.
+
+위의 비교 표는 리프 로깅을 고친 시점의 숫자입니다. 카탈로그 쪽을 줄인 뒤 SQLite 비교는 다시 돌리지 않았으므로 "10배" 에는 이번 변경이 반영되어 있지 않습니다. 삭감 벤치마크에서 하나 배운 것도 적어 둡니다 — **WAL 바이트 수는 실행마다 한 바이트까지 같은데 시간은 10% 안에서 흔들리고, 그 폭이 조각 하나의 크기만 할 때도 있습니다.** 세 번 연속 실행에서 "PK 인덱스" 조각이 21.7 ms · 4.6 ms · 24.4 ms 로 나왔습니다. 그래서 조각별 표는 항목 사이의 서열을 보는 데까지만 쓰고, 어디를 고칠지는 흔들리지 않는 바이트 수로 정합니다.
+
 파일 크기는 같은 잣대로 비교할 수 없습니다 — CanonDB 는 고정 폭, SQLite 는 가변 길이로 저장합니다. SQLite amalgamation 도 저장소에 넣지 않았습니다(`sqlite3.c` 하나가 9 MB). 비공개 저장소에서는 `-DCANON_SQLITE_DIR=<amalgamation 경로>` 를 주면 비교 타깃이 생기고, 주지 않으면 조용히 빠집니다. **이 공개 저장소에는 구현부가 없어 위 하네스가 빌드되지 않습니다** — 무엇을 어떻게 맞춰 재었는지 보여주기 위해 소스를 함께 올려두었습니다.
 
 ---
@@ -226,7 +242,7 @@ JDBC 드라이버는 순수 C11 ABI 위에 JNI 로 얹혀 있습니다. 그래�
 
 | 파일 | 내용 |
 |---|---|
-| [verification/test_canondb.cpp](verification/test_canondb.cpp) | 타입 거부, B+Tree 다단 분할, MVCC 격리, ARIES 복구, LOB 무결성, VACUUM 회수, BOM 처리, 스레드 스트레스, 외래 키와 `ALTER TABLE`, 외부 조인과 `NATURAL JOIN` 거부, CTE · 뷰 · `UNION ALL` · 서브쿼리, 그룹 커밋과 퍼지 체크포인트, 논리 WAL 레코드, 바이트 리포트 회귀 |
+| [verification/test_canondb.cpp](verification/test_canondb.cpp) | 타입 거부, B+Tree 다단 분할, MVCC 격리, ARIES 복구, LOB 무결성, VACUUM 회수, BOM 처리, 스레드 스트레스, 외래 키와 `ALTER TABLE`, 외부 조인과 `NATURAL JOIN` 거부, CTE · 뷰 · `UNION ALL` · 서브쿼리, 그룹 커밋과 퍼지 체크포인트, 논리 WAL 레코드, 카탈로그 델타 폭, 바이트 리포트 회귀 |
 | [verification/test_c_api.c](verification/test_c_api.c) | 순수 C 로 작성한 C ABI 계약 검증 |
 | [verification/test_crash_injection.cpp](verification/test_crash_injection.cpp) | 지정 지점에서 프로세스를 죽이고 복구 불변식을 확인하는 결함 주입 |
 | [verification/verify_format.py](verification/verify_format.py) | 명세만 근거로 `.cdb` · `.cdb.wal` 를 파싱하는 독립 검증기 |
@@ -239,7 +255,9 @@ JDBC 드라이버는 순수 C11 ABI 위에 JNI 로 얹혀 있습니다. 그래�
 
 네 번째는 성능 쪽에서 나왔습니다. SQLite 기준선을 두고 나서야 B+Tree 리프 삽입이 바뀐 바이트 구간을 전·후 이미지로 적어 **행당 23 KB** 를 쌓고 있다는 게 보였습니다([성능](#성능--sqlite-를-기준선으로-두기)). 리프 연산을 논리 레코드로 바꿔 행당 ~675 B 로 줄였고, `CanonBTreeLogicalWalTest` 가 행당 WAL 상한 · 커밋 레코드 redo · 같은 WAL 재적용 멱등성 · 미커밋 레코드 크래시 undo · 프로세스 내 롤백 · 복합 키와 `CHAR` 파트 · 삭제 경로를 걸고 있습니다. 세 건은 바이트 단위 명세가, 이 한 건은 외부 기준선이 잡아낸 셈입니다.
 
-CI 는 `windows-latest` · `ubuntu-latest` · `macos-latest` 에서 Debug · Release 로 빌드하고 ctest 31 케이스를 돌립니다. Release 에서는 벤치마크와 Python · Node 드라이버 테스트를, Windows Release 에서는 JDBC 네이티브 JAR 빌드와 JDBC 테스트를, 별도 잡에서 Clang ThreadSanitizer 빌드를 추가로 실행합니다. Node 드라이버 테스트는 `canondb_server` 를 띄워 TCP 로 붙어 엄격 타입 거부 · 트랜잭션 · 파라미터 바인딩 · LOB 왕복 · 토큰 인증 · 읽기 전용 거부를 세 플랫폼 모두에서 확인합니다. **이 공개 저장소에는 구현부가 없어 위 테스트가 빌드되지 않습니다** — 설계와 검증 범위를 보여주기 위해 함께 올려두었습니다.
+그 기준선은 한 번 쓰고 버리지 않았습니다. 남은 격차를 조각으로 자르는 삭감 벤치마크를 만들어 두었고, 그 표가 다음 항목 — 카탈로그 페이지를 8KB 통째로 다시 적던 것 — 을 가리켰습니다([성능](#남은-10배를-조각으로-자르기)). 고친 뒤에는 `CanonCatalogWalTest` 가 카탈로그 `PageDelta` 의 폭에 상한을 걸어 되돌아가는 것을 막습니다. 벤치마크가 가리킨 다음 자리까지 테스트로 묶어 두는 것이 여기서 정한 방식입니다.
+
+CI 는 `windows-latest` · `ubuntu-latest` · `macos-latest` 에서 Debug · Release 로 빌드하고 ctest 32 케이스를 돌립니다. Release 에서는 벤치마크와 Python · Node 드라이버 테스트를, Windows Release 에서는 JDBC 네이티브 JAR 빌드와 JDBC 테스트를, 별도 잡에서 Clang ThreadSanitizer 빌드를 추가로 실행합니다. Node 드라이버 테스트는 `canondb_server` 를 띄워 TCP 로 붙어 엄격 타입 거부 · 트랜잭션 · 파라미터 바인딩 · LOB 왕복 · 토큰 인증 · 읽기 전용 거부를 세 플랫폼 모두에서 확인합니다. **이 공개 저장소에는 구현부가 없어 위 테스트가 빌드되지 않습니다** — 설계와 검증 범위를 보여주기 위해 함께 올려두었습니다.
 
 ---
 

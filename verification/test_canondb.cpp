@@ -4,6 +4,7 @@
 #include "canondb/detail/disk_manager.hpp"
 #include "canondb/detail/wal.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -1965,4 +1966,87 @@ TEST(CanonBTreeLogicalWalTest, LeafOpsLogLogicalRecordsAndSurviveRedoUndoRollbac
         EXPECT_EQ(std::get<int64_t>(idx2.rows[0][0]), 200) << "삭제 뒤 인덱스가 순차 스캔과 갈립니다";
         db->Close();
     }
+}
+
+TEST(CanonCatalogWalTest, CatalogSaveLogsOnlyTheChangedByteSpan) {
+    // Catalog::Save 는 저장할 때마다 카탈로그 페이지를 8KB 통째로, 그것도
+    // 전·후 이미지 둘 다 PageDelta 에 적고 있었습니다. 테이블이 힙 페이지를
+    // 하나 얻을 때마다(그리고 B+Tree 루트가 옮겨질 때마다) 불리는 함수라,
+    // 적재 중 WAL 의 23% 가 "u32 네 바이트가 바뀌었다" 를 레코드 16KB 로
+    // 적는 데 쓰였습니다. docs/PERFORMANCE-TODO.md 1번 항목이 이것입니다.
+    //
+    // 되돌아가면 바로 걸리게, 카탈로그 페이지를 가리키는 PageDelta 의 폭에
+    // 상한을 둡니다. 보조 인덱스를 두지 않아 B+Tree 분할의 넓은 델타가
+    // 섞이지 않게 했습니다.
+    TempDb tmp("catalog_delta_span");
+    DbConfig cfg;
+    cfg.sync_wal_on_commit = false;
+    auto db = Database::Open(tmp.Path(), cfg).Value();
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 PRIMARY KEY, pad CHAR(200) NOT NULL);").IsOk());
+
+    auto hdr = DatabaseInspector::InspectFileHeader(*db);
+    ASSERT_TRUE(hdr.IsOk()) << hdr.Error();
+    const uint32_t catalog_pid = hdr.Value().catalog_page_id;
+    ASSERT_NE(catalog_pid, kInvalidPageId);
+
+    // 행을 넓게 잡아 힙 페이지를 수십 장 얻게 만듭니다 — 그만큼 Save() 가
+    // 불립니다.
+    const std::string pad(200, 'x');
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int64_t i = 0; i < 1200; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{i}, Value{pad}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+    auto wal = DatabaseInspector::InspectWal(*db);
+    ASSERT_TRUE(wal.IsOk()) << wal.Error();
+
+    int catalog_deltas = 0;
+    uint16_t widest = 0;
+    for (const auto& f : wal.Value().frames) {
+        if (f.type_name != "PageDelta" || f.page_id != catalog_pid) continue;
+        ++catalog_deltas;
+        widest = (std::max)(widest, f.data_len);
+    }
+
+    // 카탈로그 델타가 아예 안 보이면 상한 검사가 빈 집합을 보고 통과하는
+    // 꼴이 되므로, 실제로 여러 번 적혔다는 것부터 확인합니다.
+    ASSERT_GT(catalog_deltas, 10)
+        << "카탈로그 PageDelta 가 " << catalog_deltas
+        << "건뿐입니다. 힙이 자라지 않았거나 Save() 가 불리지 않은 것 같습니다";
+    EXPECT_LT(widest, 1024)
+        << "카탈로그 PageDelta 가 " << widest
+        << " B 까지 넓어졌습니다. 바뀐 구간만 적는 것이 아니라 페이지를 통째로 "
+           "적고 있는 것 같습니다 (페이지 크기 " << kPageSize << " B)";
+    std::cout << "[catalog WAL] 카탈로그 PageDelta " << catalog_deltas
+              << "건, 가장 넓은 구간 " << widest << " B" << std::endl;
+
+    // 좁힌 전 이미지로 롤백도 제대로 되는지. 힙이 더 자라는 트랜잭션을
+    // 되돌린 뒤 카탈로그를 다시 읽어 테이블이 멀쩡한지 봅니다.
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int64_t i = 2000; i < 2400; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{i}, Value{pad}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+    {
+        auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+        EXPECT_EQ(std::get<int64_t>(cnt.Value().rows[0][0]), 1200);
+    }
+    db->Close();
+
+    // 다시 열어 복구를 돌립니다. 좁힌 델타가 잘못 적혔다면 카탈로그 CRC 가
+    // 깨져 Open 이나 스키마 조회에서 드러납니다.
+    auto reopened = Database::Open(tmp.Path());
+    ASSERT_TRUE(reopened.IsOk()) << reopened.Error();
+    auto db2 = std::move(reopened).Value();
+    auto schema = DatabaseInspector::InspectSchema(*db2);
+    ASSERT_TRUE(schema.IsOk()) << schema.Error();
+    auto cnt2 = db2->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(cnt2.IsOk()) << cnt2.Error();
+    EXPECT_EQ(std::get<int64_t>(cnt2.Value().rows[0][0]), 1200);
+    db2->Close();
 }
