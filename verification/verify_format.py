@@ -375,6 +375,54 @@ def parse_catalog(
                 if tbl:
                     im.key_parts = [(tbl.columns[c].col_type, tbl.columns[c].storage_bytes) for c in cidxs]
 
+    # Optional foreign-key definitions ("FKEY" = 0x464B4559 LE)
+    if off + 8 <= len(blob) and u32_le(blob, off) == 0x464B4559:
+        off += 4
+        fk_cnt = u32_le(blob, off); off += 4
+        for _ in range(fk_cnt):
+            _tid = u32_le(blob, off); off += 4
+            _cidx = u16_le(blob, off); off += 2
+            _rtid = u32_le(blob, off); off += 4
+            _rcidx = u16_le(blob, off); off += 2
+            _, off = read_len2_str(blob, off)
+            _, off = read_len2_str(blob, off)
+            _, off = read_len2_str(blob, off)
+
+    # Optional FK ON DELETE rules ("FKOD" = 0x464B4F44 LE)
+    if off + 8 <= len(blob) and u32_le(blob, off) == 0x464B4F44:
+        off += 4
+        fk_rule_cnt = u32_le(blob, off); off += 4
+        for _ in range(fk_rule_cnt):
+            _tid = u32_le(blob, off); off += 4
+            _fi = u16_le(blob, off); off += 2
+            _rule = blob[off]; off += 1
+
+    # Optional column DEFAULT expressions ("CDEF" = 0x43444546 LE)
+    if off + 8 <= len(blob) and u32_le(blob, off) == 0x43444546:
+        off += 4
+        cdef_cnt = u32_le(blob, off); off += 4
+        for _ in range(cdef_cnt):
+            _tid = u32_le(blob, off); off += 4
+            _ci = u16_le(blob, off); off += 2
+            _, off = read_len2_str(blob, off)
+
+    # Optional CHECK constraints ("CHKC" = 0x43484B43 LE)
+    if off + 8 <= len(blob) and u32_le(blob, off) == 0x43484B43:
+        off += 4
+        chk_cnt = u32_le(blob, off); off += 4
+        for _ in range(chk_cnt):
+            _tid = u32_le(blob, off); off += 4
+            _, off = read_len2_str(blob, off)
+            _, off = read_len2_str(blob, off)
+
+    # Optional persistent VIEW definitions ("VIEW" = 0x56494557 LE)
+    if off + 8 <= len(blob) and u32_le(blob, off) == 0x56494557:
+        off += 4
+        view_cnt = u32_le(blob, off); off += 4
+        for _ in range(view_cnt):
+            _, off = read_len2_str(blob, off)
+            _, off = read_len2_str(blob, off)
+
     if off != len(blob):
         raise ValueError(f"Catalog blob trailing unconsumed bytes: parsed={off}, total={len(blob)}")
 

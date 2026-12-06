@@ -80,6 +80,33 @@ C++ 구조체 자연 정렬(8바이트 정렬) 기준 **`sizeof(FileHeaderPage) 
   오프셋 `+20`부터 `+20 + chunk_bytes - 1`까지의 **청크 페이로드(`chunk_bytes` bytes)** 만 검증합니다. (헤더 자체는 `page_type == 2` 및 `20 + chunk_bytes <= 8192` 범위 체크와 WAL 프레임 CRC로 보호됩니다.)
 - **직렬화 `blob` 포맷**:
   `next_table_id(4)` + `next_index_id(4)` + `table_count(4)` -> 각 테이블(`table_id(4)`, `first_page_id(4)`, `last_page_id(4)`, `name(len2 + bytes)`, `col_count(2)` -> 각 컬럼 `name(len2 + bytes)`, `type(1)`, `flags(1: bit0=NOT NULL, bit1=PK, bit2=UNIQUE)`, `char_len(2)`) -> `index_count(4)` -> 각 인덱스(`index_id(4)`, `table_id(4)`, `col_idx(2)`, `key_type(1)`, `is_unique(1)`, `key_bytes(2)`, `root_page_id(4)`, `name(len2 + bytes)`).
+
+  위 필수 구역 뒤에 **선택 구역**이 이어집니다. 각 구역은 담을 내용이 하나도 없으면 아예 기록되지 않으므로, 선택 구역이 전부 빠진 블롭도 정상입니다.
+
+#### 카탈로그 `blob` 선택 구역
+
+각 구역의 머리는 `marker(4)` + `count(4)` 이고, 그 뒤에 `count` 개의 항목이 이어집니다.
+
+| 마커 | `uint32_t` 상수 | 디스크 바이트 | 항목 하나의 배치 |
+| :--- | :--- | :--- | :--- |
+| `CMPX` | `0x434D5058` | `58 50 4D 43` | `index_id(4)`, `n_cols(2)`, `col_idx(2)` × `n_cols` |
+| `FKEY` | `0x464B4559` | `59 45 4B 46` | `table_id(4)`, `col_idx(2)`, `ref_table_id(4)`, `ref_col_idx(2)`, `name(len2 + bytes)`, `ref_table_name(len2 + bytes)`, `ref_col_name(len2 + bytes)` |
+| `FKOD` | `0x464B4F44` | `44 4F 4B 46` | `table_id(4)`, `fk_idx(2)`, `on_delete(1)` |
+| `CDEF` | `0x43444546` | `46 45 44 43` | `table_id(4)`, `col_idx(2)`, `expr_sql(len2 + bytes)` |
+| `CHKC` | `0x43484B43` | `43 4B 48 43` | `table_id(4)`, `name(len2 + bytes)`, `expr_sql(len2 + bytes)` |
+| `VIEW` | `0x56494557` | `57 45 49 56` | `name(len2 + bytes)`, `select_sql(len2 + bytes)` |
+
+- **마커는 `uint32_t` 리틀엔디언으로 기록됩니다.** 표의 네 글자 표기는 그 상수를 빅엔디언으로 읽었을 때의 ASCII 이고, 실제 디스크 바이트는 뒤집혀 있습니다. 헥스 덤프에서 `FKEY` 구역은 `YEKF` 로 보입니다. 덤프를 직접 읽을 때 걸리기 쉬운 지점입니다.
+- **`CMPX`** 는 컬럼이 2개 이상인 복합 인덱스만 담습니다. 단일 컬럼 인덱스는 필수 구역의 `col_idx` 로 충분하므로 여기에 나타나지 않습니다. 복합 인덱스의 키 파트 타입은 이 구역의 `col_idx` 로 테이블 스키마를 되짚어 복원합니다.
+- **`FKOD`** 는 `on_delete` 가 기본값(`0 = RESTRICT`)이 **아닌** 외래 키만 담습니다(`1 = CASCADE`, `2 = SET NULL`). `FKEY` 구역에 있지만 `FKOD` 에 없는 외래 키는 `RESTRICT` 입니다. `fk_idx` 는 해당 테이블의 `FKEY` 등장 순서를 가리키는 인덱스입니다.
+- **`CDEF`** 는 `DEFAULT` 식이 비어 있지 않은 컬럼만 담습니다.
+
+#### 선택 구역을 읽는 규칙과 그 함정
+
+리더는 **현재 위치에서** 4바이트를 엿보아(peek) 마커가 일치할 때만 그 구역을 소비하고, 일치하지 않으면 그 구역이 없는 것으로 보고 다음 구역을 같은 방식으로 시도합니다. 구역을 이름으로 찾아가는 것이 아니라 **위에 적힌 순서 그대로** 훑기 때문에, 순서 자체가 포맷의 일부입니다.
+
+- **새 구역은 반드시 맨 뒤에 붙여야 합니다.** 중간에 끼우면, 그 마커를 모르는 리더가 거기서 멈추고 **그 뒤의 모든 구역을 조용히 버립니다.** 예를 들어 `FKEY` 와 `FKOD` 사이에 새 구역을 넣으면, 구버전 리더는 `ON DELETE` 규칙과 `DEFAULT` 식과 `CHECK` 제약과 `VIEW` 정의를 전부 잃은 채로 데이터베이스를 엽니다. 오류는 나지 않습니다.
+- `Catalog::Load` 는 파싱을 마친 뒤 **남은 바이트를 검사하지 않습니다.** 그래서 위와 같은 상황이 조용히 지나갑니다. 반면 독립 검증기(`tools/verify_format.py`)는 블롭을 끝까지 소비했는지 확인하고 남으면 실패하므로, 이 지점에서는 검증기가 엔진보다 엄격합니다. 포맷에 구역을 더하고 검증기를 고치지 않으면 `CanonFormatVerifierPythonTest` 가 먼저 멈춥니다 — 그게 이 검증기를 두는 이유입니다.
   - **복합 인덱스 확장 섹션 (`"CMPX"`, 선택적)**: 복합 인덱스가 1개 이상 존재할 때만 `blob` 말미에 `0x434D5058(4 LE)` + `comp_count(4)` + `[index_id(4), col_count(2), col_idx_0(2), ...]` 가 추가됩니다(단일 컬럼 DB는 바이트 동일성 유지). 복합 인덱스 키(`key_bytes <= 256`)는 선언 순서대로 각 컬럼의 `storage_bytes` 를 패딩 없이 이어붙여 구성합니다.
 
 ---
