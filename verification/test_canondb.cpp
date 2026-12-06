@@ -2050,3 +2050,95 @@ TEST(CanonCatalogWalTest, CatalogSaveLogsOnlyTheChangedByteSpan) {
     EXPECT_EQ(std::get<int64_t>(cnt2.Value().rows[0][0]), 1200);
     db2->Close();
 }
+
+TEST(CanonHeapWalTest, PageHeaderDeltaLogsOnlyTheChangedBytes) {
+    // 행을 하나 넣을 때마다 TuplePageHeader 40바이트를 전·후로 적고 있었습니다.
+    // 실제로 바뀌는 것은 alive_count 뿐이고, 그것도 보통 낮은 바이트 하나입니다.
+    // PageDelta 는 전·후를 둘 다 실으니 40바이트 구간이 로그 80바이트가 되어,
+    // 인덱스 없는 적재에서 행당 112 B, WAL 의 34% 를 쓰고 있었습니다
+    // (docs/PERFORMANCE-TODO.md 2번).
+    //
+    // 여기서 보는 것은 "헤더 영역에 적힌 델타가 좁아야 한다" 입니다. 헤더는
+    // 페이지 맨 앞 40바이트이므로 [0,40) 안에 들어오는 델타가 헤더 쓰임새이고,
+    // 인덱스 노드 분할처럼 넓은 델타는 여기 걸리지 않습니다. 보조 인덱스를
+    // 두지 않아 애초에 섞이지도 않게 했습니다.
+    TempDb tmp("heap_header_delta");
+    DbConfig cfg;
+    cfg.sync_wal_on_commit = false;
+    auto db = Database::Open(tmp.Path(), cfg).Value();
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 PRIMARY KEY, pad CHAR(200) NOT NULL);").IsOk());
+
+    auto hdr = DatabaseInspector::InspectFileHeader(*db);
+    ASSERT_TRUE(hdr.IsOk()) << hdr.Error();
+    const uint32_t catalog_pid = hdr.Value().catalog_page_id;
+
+    const std::string pad(200, 'x');
+    const int64_t kRows = 1200;
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int64_t i = 0; i < kRows; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{i}, Value{pad}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+    auto wal = DatabaseInspector::InspectWal(*db);
+    ASSERT_TRUE(wal.IsOk()) << wal.Error();
+
+    int header_deltas = 0;
+    uint16_t widest = 0;
+    int full_header_writes = 0;
+    for (const auto& f : wal.Value().frames) {
+        if (f.type_name != "PageDelta" || f.page_id == catalog_pid) continue;
+        if (static_cast<size_t>(f.offset) + f.data_len > 40) continue;
+        ++header_deltas;
+        widest = (std::max)(widest, f.data_len);
+        if (f.offset == 0 && f.data_len == 40) ++full_header_writes;
+    }
+
+    // 상한 검사가 빈 집합을 보고 통과하지 않도록, 헤더 델타가 실제로 행마다
+    // 적혔다는 것부터 확인합니다. 행 수보다 조금 적게 나오는 것이 맞습니다 —
+    // 페이지를 새로 붙일 때는 첫 행을 init 이미지에 미리 박아 PageInit 하나로
+    // 적으므로 그 행에는 헤더 델타가 없고, 대신 앞 페이지에 next_page_id
+    // 4바이트 델타가 하나 생깁니다.
+    ASSERT_GT(header_deltas, static_cast<int>(kRows) / 2)
+        << "헤더 델타가 " << header_deltas << "건뿐입니다. 삽입 경로가 헤더를 "
+           "적지 않거나 이 테스트가 엉뚱한 것을 세고 있습니다";
+    EXPECT_EQ(full_header_writes, 0)
+        << "헤더 40바이트를 통째로 적는 PageDelta 가 " << full_header_writes
+        << "건 있습니다. 바뀐 구간만 적는 것으로 되돌려야 합니다";
+    // alive_count 는 2바이트고, 페이지 링크(next_page_id)는 4바이트입니다.
+    EXPECT_LE(widest, 8)
+        << "헤더 영역 델타가 " << widest << " B 까지 넓어졌습니다";
+    std::cout << "[heap WAL] 헤더 델타 " << header_deltas << "건, 가장 넓은 구간 "
+              << widest << " B" << std::endl;
+
+    // 좁힌 전 이미지로 롤백이 되는지, 그리고 재시작 복구가 같은 결과를 내는지.
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int64_t i = 5000; i < 5400; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{i}, Value{pad}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+    {
+        auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+        EXPECT_EQ(std::get<int64_t>(cnt.Value().rows[0][0]), kRows);
+    }
+    db->Close();
+
+    auto reopened = Database::Open(tmp.Path());
+    ASSERT_TRUE(reopened.IsOk()) << reopened.Error();
+    auto db2 = std::move(reopened).Value();
+    auto cnt2 = db2->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(cnt2.IsOk()) << cnt2.Error();
+    EXPECT_EQ(std::get<int64_t>(cnt2.Value().rows[0][0]), kRows);
+    // 되돌린 뒤 같은 키를 다시 넣을 수 있어야 합니다 — 롤백이 점유 비트와
+    // alive_count 를 모두 제대로 되돌렸다는 뜻입니다.
+    ASSERT_TRUE(db2->Execute("INSERT INTO t VALUES (?, ?);",
+                             {Value{int64_t{5000}}, Value{pad}}).IsOk());
+    auto cnt3 = db2->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(cnt3.IsOk()) << cnt3.Error();
+    EXPECT_EQ(std::get<int64_t>(cnt3.Value().rows[0][0]), kRows + 1);
+    db2->Close();
+}
