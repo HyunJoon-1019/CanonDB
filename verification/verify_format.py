@@ -57,6 +57,7 @@ WAL_TYPES = {
     7: "FreePage",
     8: "BTreeLeafInsert",
     9: "BTreeLeafDelete",
+    10: "SlotInsert",
 }
 
 # Spec 2.5: 인덱스 키는 리틀엔디언 원본 그대로이므로 memcmp 순서가 논리
@@ -621,10 +622,29 @@ def parse_tables_data(
             for s in range(capacity):
                 if p[40 + (s >> 3)] & (1 << (s & 7)):
                     occ_indices.append(s)
+            occ_set = set(occ_indices)
             if len(occ_indices) != alive_count:
                 raise ValueError(
                     f"TupleData page {cur} alive_count={alive_count} != occupied bitmap bits={len(occ_indices)}"
                 )
+
+            # 명세 2.3 "빈 슬롯 불변식": 점유 비트가 0 인 슬롯의 본문은 전부
+            # 0x00 이어야 합니다. 이 불변식이 있어서 SlotInsert 가 변경 전
+            # 이미지를 싣지 않고도 되돌릴 수 있습니다(명세 3.2). 깨져 있으면
+            # 되돌린 삽입의 바이트가 남아 있다는 뜻이고, 외부 파서가 그
+            # 슬롯의 LobRef 를 해석하면 이미 회수된 페이지를 가리킵니다.
+            for s in range(capacity):
+                if s in occ_set:
+                    continue
+                soff = 40 + bitmap_bytes + s * row_stride
+                if any(p[soff : soff + row_stride]):
+                    nz = next(
+                        i for i in range(row_stride) if p[soff + i] != 0
+                    )
+                    raise ValueError(
+                        f"TupleData page {cur} slot {s} is unoccupied but its body is not "
+                        f"zero-filled (first non-zero byte at slot offset {nz})"
+                    )
 
             for s in occ_indices:
                 soff = 40 + bitmap_bytes + s * row_stride
@@ -1006,6 +1026,17 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
                     f"{WAL_TYPES[rtype]} at offset {pos} must leave offset unused, got {offset}"
                 )
             leaf_entry = parse_btree_leaf_payload(payload[25 : 25 + data_len], pos, WAL_TYPES[rtype])
+        elif rtype == 10:  # SlotInsert
+            # 명세 3.2: old_bytes 를 싣지 않고, offset 은 바이트 오프셋이 아니라
+            # 슬롯 인덱스입니다. data_len 은 row_stride 라서 여기서는 길이
+            # 공식만 봅니다 — row_stride / capacity 교차 검증은 데이터 파일의
+            # 페이지 헤더가 있어야 하므로 verify_db 에서 합니다.
+            if payload_len != 25 + data_len:
+                raise ValueError(f"Invalid SlotInsert lengths at offset {pos}")
+            if data_len == 0:
+                raise ValueError(f"SlotInsert at offset {pos} has data_len=0")
+            if page_id == INVALID_PAGE_ID:
+                raise ValueError(f"SlotInsert at offset {pos} must name a TupleData page")
         else:
             if payload_len != 25 or data_len != 0:
                 raise ValueError(f"Invalid {WAL_TYPES[rtype]} lengths at offset {pos}")
@@ -1169,6 +1200,30 @@ def verify_db(db_path: str, wal_path: Optional[str]) -> Dict[str, Any]:
 
     if wal_path and os.path.exists(wal_path):
         result["wal"] = parse_wal(wal_path)
+        # 명세 3.2: SlotInsert 의 data_len 은 대상 페이지의 row_stride 와 같아야
+        # 하고 offset(슬롯 인덱스)은 capacity 보다 작아야 합니다. 프레임만
+        # 보고는 알 수 없어서 여기서 봅니다. 그 사이에 페이지가 회수되어 다른
+        # 종류로 재사용되었을 수 있으므로, 지금 TupleData 인 페이지만 봅니다.
+        for fr in result["wal"]["frames"]:
+            if fr["type"] != "SlotInsert":
+                continue
+            ps = page_summaries.get(fr["page_id"])
+            if ps is None or ps.get("page_type") != 3:
+                warnings.append(
+                    f"SlotInsert lsn={fr['lsn']} targets page {fr['page_id']} which is not a "
+                    f"TupleData page in the current image; geometry not cross-checked"
+                )
+                continue
+            if fr["data_len"] != ps["row_stride"]:
+                raise ValueError(
+                    f"SlotInsert lsn={fr['lsn']} data_len={fr['data_len']} != page "
+                    f"{fr['page_id']} row_stride={ps['row_stride']}"
+                )
+            if fr["offset"] >= ps["capacity"]:
+                raise ValueError(
+                    f"SlotInsert lsn={fr['lsn']} slot_idx={fr['offset']} >= page "
+                    f"{fr['page_id']} capacity={ps['capacity']}"
+                )
 
     return result
 
@@ -1368,9 +1423,9 @@ def run_self_test(cli_path: str) -> None:
         if wal_parsed["frame_count"] == 0:
             raise AssertionError("Expected non-zero WAL frames during active uncommitted transaction checkpoint")
         types_seen = {fr["type"] for fr in wal_parsed["frames"]}
-        # BTreeLeafInsert 를 요구해 두면, 리프 삽입이 물리 델타로 되돌아가는
-        # 회귀를 이 검증기가 바로 잡습니다.
-        for required_wt in ("BeginTxn", "PageDelta", "PageInit", "BTreeLeafInsert"):
+        # BTreeLeafInsert 와 SlotInsert 를 요구해 두면, 리프 삽입이나 힙 삽입이
+        # 물리 델타로 되돌아가는 회귀를 이 검증기가 바로 잡습니다.
+        for required_wt in ("BeginTxn", "PageDelta", "PageInit", "BTreeLeafInsert", "SlotInsert"):
             if required_wt not in types_seen:
                 raise AssertionError(f"Expected {required_wt} in WAL, saw {types_seen}")
 

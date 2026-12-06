@@ -2096,18 +2096,20 @@ TEST(CanonHeapWalTest, PageHeaderDeltaLogsOnlyTheChangedBytes) {
         if (f.offset == 0 && f.data_len == 40) ++full_header_writes;
     }
 
-    // 상한 검사가 빈 집합을 보고 통과하지 않도록, 헤더 델타가 실제로 행마다
-    // 적혔다는 것부터 확인합니다. 행 수보다 조금 적게 나오는 것이 맞습니다 —
-    // 페이지를 새로 붙일 때는 첫 행을 init 이미지에 미리 박아 PageInit 하나로
-    // 적으므로 그 행에는 헤더 델타가 없고, 대신 앞 페이지에 next_page_id
-    // 4바이트 델타가 하나 생깁니다.
-    ASSERT_GT(header_deltas, static_cast<int>(kRows) / 2)
-        << "헤더 델타가 " << header_deltas << "건뿐입니다. 삽입 경로가 헤더를 "
-           "적지 않거나 이 테스트가 엉뚱한 것을 세고 있습니다";
+    // 상한 검사가 빈 집합을 보고 통과하지 않도록, 헤더 영역 델타가 실제로
+    // 적혔다는 것부터 확인합니다. 행 수와는 상관이 없습니다 — 빈 슬롯에 넣는
+    // 삽입은 이제 SlotInsert 레코드 하나로 나가고 그 안에서 alive_count 까지
+    // 책임지므로(명세 3.2), 행마다 생기던 헤더 델타가 사라졌습니다. 남은
+    // 헤더 영역 델타는 페이지를 새로 붙일 때 앞 페이지에 적는 next_page_id
+    // 4바이트짜리입니다. 그래서 건수는 페이지 수만큼입니다.
+    ASSERT_GT(header_deltas, 10)
+        << "헤더 영역 델타가 " << header_deltas << "건뿐입니다. 힙이 자라지 "
+           "않았거나 이 테스트가 엉뚱한 것을 세고 있습니다";
     EXPECT_EQ(full_header_writes, 0)
         << "헤더 40바이트를 통째로 적는 PageDelta 가 " << full_header_writes
         << "건 있습니다. 바뀐 구간만 적는 것으로 되돌려야 합니다";
-    // alive_count 는 2바이트고, 페이지 링크(next_page_id)는 4바이트입니다.
+    // 남은 것은 페이지 링크(next_page_id) 4바이트입니다. VACUUM 이 헤더를
+    // 고치는 경로도 같은 좁히기를 지납니다.
     EXPECT_LE(widest, 8)
         << "헤더 영역 델타가 " << widest << " B 까지 넓어졌습니다";
     std::cout << "[heap WAL] 헤더 델타 " << header_deltas << "건, 가장 넓은 구간 "
@@ -2141,4 +2143,246 @@ TEST(CanonHeapWalTest, PageHeaderDeltaLogsOnlyTheChangedBytes) {
     ASSERT_TRUE(cnt3.IsOk()) << cnt3.Error();
     EXPECT_EQ(std::get<int64_t>(cnt3.Value().rows[0][0]), kRows + 1);
     db2->Close();
+}
+
+TEST(CanonSlotInsertWalTest, HeapInsertLogsOneLogicalRecordAndSurvivesRedoUndoRollback) {
+    // 빈 슬롯에 행을 넣는 것을 물리 델타로 적으면 레코드 셋이 나갑니다 —
+    // 슬롯 본문(PageDelta 라 전·후 둘 다, 행 크기의 두 배), 점유 비트
+    // 1바이트, alive_count 를 담은 헤더 구간. 그런데 빈 슬롯에 덮어쓰는
+    // 것이라 변경 전 이미지가 필요하지 않습니다. 되돌릴 때는 점유 비트를
+    // 내리고 본문을 0 으로 채우면 명세 2.3 의 빈 슬롯 불변식이 복원됩니다.
+    // 그래서 SlotInsert(명세 3.2) 하나로 줄였습니다.
+    //
+    // 1. 로그 양과 모양: 삽입마다 SlotInsert 가 하나씩, 행 크기만큼만.
+    {
+        TempDb tmp("slot_insert_shape");
+        DbConfig cfg;
+        cfg.sync_wal_on_commit = false;
+        auto db = Database::Open(tmp.Path(), cfg).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, pad CHAR(200) NOT NULL);").IsOk());
+        const auto schema = db->GetTableSchema("t");
+        ASSERT_TRUE(schema.has_value());
+        const uint16_t stride = schema->row_stride;
+
+        const std::string pad(200, 'x');
+        const int64_t kRows = 1200;
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < kRows; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                    {Value{i}, Value{pad}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        auto wal = DatabaseInspector::InspectWal(*db);
+        ASSERT_TRUE(wal.IsOk()) << wal.Error();
+        int slot_inserts = 0;
+        int body_sized_deltas = 0;
+        for (const auto& f : wal.Value().frames) {
+            if (f.type_name == "SlotInsert") {
+                ++slot_inserts;
+                EXPECT_EQ(f.data_len, stride)
+                    << "SlotInsert 의 data_len 은 row_stride 여야 합니다";
+            } else if (f.type_name == "PageDelta" && f.data_len == stride) {
+                ++body_sized_deltas;
+            }
+        }
+        // 새 페이지를 붙일 때는 첫 행이 PageInit 안에 담기므로 SlotInsert 가
+        // 행 수보다 페이지 수만큼 적습니다.
+        EXPECT_GT(slot_inserts, static_cast<int>(kRows) / 2)
+            << "SlotInsert 가 " << slot_inserts << "건뿐입니다";
+        EXPECT_EQ(body_sized_deltas, 0)
+            << "슬롯 본문 크기의 PageDelta 가 " << body_sized_deltas
+            << "건 있습니다. 힙 삽입이 물리 델타로 되돌아간 것 같습니다";
+        std::cout << "[slot WAL] SlotInsert " << slot_inserts << "건, row_stride "
+                  << stride << " B" << std::endl;
+        db->Close();
+    }
+
+    // 2. 롤백: 되돌린 슬롯의 본문이 0 으로 채워져 있어야 합니다. 이것이
+    //    명세 2.3 의 빈 슬롯 불변식이고, 전 이미지를 싣지 않아도 되는 근거가
+    //    바로 이것입니다. 깨져 있으면 되돌린 행의 바이트가 디스크에 남고,
+    //    외부 파서가 그 슬롯의 LobRef 를 해석하면 회수된 페이지를 가리킵니다.
+    {
+        TempDb tmp("slot_insert_rollback");
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, nm CHAR(40) NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (1, 'keep');").IsOk());
+
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 100; i < 140; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, 'gone');",
+                                    {Value{i}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+
+        auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+        EXPECT_EQ(std::get<int64_t>(cnt.Value().rows[0][0]), 1);
+
+        const auto pages = DatabaseInspector::InspectPages(*db);
+        ASSERT_TRUE(pages.IsOk()) << pages.Error();
+        int checked_empty_slots = 0;
+        for (const auto& ps : pages.Value()) {
+            if (ps.page_type_name != "TupleData") continue;
+            auto det = DatabaseInspector::InspectPage(*db, ps.page_id);
+            ASSERT_TRUE(det.IsOk()) << det.Error();
+            const auto& d = det.Value();
+            ASSERT_EQ(d.raw_bytes.size(), static_cast<size_t>(kPageSize));
+            for (const auto& slot : d.tuple_slots) {
+                if (slot.occupied) continue;
+                ++checked_empty_slots;
+                for (uint16_t b = 0; b < d.summary.row_stride; ++b) {
+                    ASSERT_EQ(d.raw_bytes[slot.offset + b], 0u)
+                        << "페이지 " << ps.page_id << " 슬롯 " << slot.slot_idx
+                        << " 는 비어 있는데 본문 " << b << "번 바이트가 0 이 "
+                           "아닙니다. 되돌린 삽입의 바이트가 남아 있습니다";
+                }
+            }
+        }
+        EXPECT_GT(checked_empty_slots, 0) << "검사한 빈 슬롯이 없습니다";
+
+        // 되돌린 키를 다시 넣을 수 있어야 합니다 — 점유 비트와 alive_count 가
+        // 둘 다 제대로 내려갔다는 뜻입니다.
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (100, 'again');").IsOk());
+        auto cnt2 = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(cnt2.IsOk()) << cnt2.Error();
+        EXPECT_EQ(std::get<int64_t>(cnt2.Value().rows[0][0]), 2);
+        db->Close();
+    }
+
+    // 3. 커밋된 SlotInsert 의 Redo, 그리고 같은 WAL 을 두 번 적용해도 같은
+    //    결과(멱등). 적용기가 "비트가 이미 1이면 넘김" 이 아니면 두 번째
+    //    적용에서 alive_count 가 어긋나거나 행이 겹칩니다.
+    {
+        TempDb tmp("slot_insert_redo");
+        std::filesystem::path snap_db = tmp.Path();
+        snap_db += ".snap";
+        std::filesystem::path snap_wal = tmp.WalPath();
+        snap_wal += ".snap";
+
+        {
+            DbConfig cfg;
+            cfg.sync_wal_on_commit = true;
+            auto db = Database::Open(tmp.Path(), cfg).Value();
+            ASSERT_TRUE(db->Execute(
+                "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL);").IsOk());
+            ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_grp ON t (grp);").IsOk());
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int64_t i = 0; i < 700; ++i) {
+                ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                        {Value{i}, Value{(i * 7919) % 350}}).IsOk());
+            }
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+            std::filesystem::copy_file(tmp.Path(), snap_db,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(tmp.WalPath(), snap_wal,
+                                       std::filesystem::copy_options::overwrite_existing);
+            db->Close();
+        }
+
+        auto counts = [](Database& db) {
+            auto seq = db.Execute("SELECT COUNT(*) FROM t;").Value();
+            auto idx = db.Execute("SELECT COUNT(*) FROM t WHERE grp BETWEEN 0 AND 100000;").Value();
+            return std::pair<int64_t, int64_t>{std::get<int64_t>(seq.rows[0][0]),
+                                               std::get<int64_t>(idx.rows[0][0])};
+        };
+
+        std::filesystem::copy_file(snap_db, tmp.Path(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        {
+            auto db = Database::Open(tmp.Path()).Value();
+            const auto c = counts(*db);
+            EXPECT_EQ(c.first, 700) << "커밋된 SlotInsert 의 redo 가 빠졌습니다";
+            EXPECT_EQ(c.second, 700) << "순차 스캔과 인덱스 스캔이 갈립니다";
+            db->Close();
+        }
+
+        // 이미 적용이 끝난 데이터 파일에 같은 WAL 을 다시 물려 복구를 한 번 더.
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        {
+            auto reopened = Database::Open(tmp.Path());
+            ASSERT_TRUE(reopened.IsOk()) << reopened.Error();
+            auto db = std::move(reopened).Value();
+            const auto c = counts(*db);
+            EXPECT_EQ(c.first, 700) << "같은 WAL 재적용에서 멱등성이 깨졌습니다";
+            EXPECT_EQ(c.second, 700) << "같은 WAL 재적용에서 멱등성이 깨졌습니다";
+            db->Close();
+        }
+
+        std::error_code ec;
+        std::filesystem::remove(snap_db, ec);
+        std::filesystem::remove(snap_wal, ec);
+    }
+
+    // 4. 미커밋 SlotInsert 의 복구 Undo. 커밋 전에 파일을 떠 두고 그 상태로
+    //    다시 열면, 복구가 미커밋 삽입을 되돌려야 합니다.
+    {
+        TempDb tmp("slot_insert_crash_undo");
+        std::filesystem::path snap_db = tmp.Path();
+        snap_db += ".snap";
+        std::filesystem::path snap_wal = tmp.WalPath();
+        snap_wal += ".snap";
+
+        {
+            DbConfig cfg;
+            cfg.sync_wal_on_commit = true;
+            auto db = Database::Open(tmp.Path(), cfg).Value();
+            ASSERT_TRUE(db->Execute(
+                "CREATE TABLE t (id INT64 PRIMARY KEY, nm CHAR(30) NOT NULL);").IsOk());
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (1, 'committed');").IsOk());
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int64_t i = 10; i < 60; ++i) {
+                ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, 'pending');",
+                                        {Value{i}}).IsOk());
+            }
+            ASSERT_TRUE(db->Execute("CHECKPOINT;").IsOk());
+            std::filesystem::copy_file(tmp.Path(), snap_db,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(tmp.WalPath(), snap_wal,
+                                       std::filesystem::copy_options::overwrite_existing);
+            ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+            db->Close();
+        }
+
+        std::filesystem::copy_file(snap_db, tmp.Path(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        {
+            auto reopened = Database::Open(tmp.Path());
+            ASSERT_TRUE(reopened.IsOk()) << reopened.Error();
+            auto db = std::move(reopened).Value();
+            auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+            ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+            EXPECT_EQ(std::get<int64_t>(cnt.Value().rows[0][0]), 1)
+                << "미커밋 SlotInsert 가 되돌려지지 않았습니다";
+            // 되돌린 슬롯 본문도 0 이어야 합니다.
+            const auto pages = DatabaseInspector::InspectPages(*db);
+            ASSERT_TRUE(pages.IsOk()) << pages.Error();
+            for (const auto& ps : pages.Value()) {
+                if (ps.page_type_name != "TupleData") continue;
+                auto det = DatabaseInspector::InspectPage(*db, ps.page_id);
+                ASSERT_TRUE(det.IsOk()) << det.Error();
+                const auto& d = det.Value();
+                for (const auto& slot : d.tuple_slots) {
+                    if (slot.occupied) continue;
+                    for (uint16_t b = 0; b < d.summary.row_stride; ++b) {
+                        ASSERT_EQ(d.raw_bytes[slot.offset + b], 0u)
+                            << "복구 undo 뒤 페이지 " << ps.page_id << " 슬롯 "
+                            << slot.slot_idx << " 본문이 0 이 아닙니다";
+                    }
+                }
+            }
+            db->Close();
+        }
+
+        std::error_code ec;
+        std::filesystem::remove(snap_db, ec);
+        std::filesystem::remove(snap_wal, ec);
+    }
 }
