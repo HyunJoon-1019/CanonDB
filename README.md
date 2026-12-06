@@ -1,0 +1,148 @@
+# CanonDB
+
+[![Headers](https://github.com/HyunJoon-1019/CanonDB/actions/workflows/headers.yml/badge.svg)](https://github.com/HyunJoon-1019/CanonDB/actions/workflows/headers.yml)
+[![Docs](https://github.com/HyunJoon-1019/CanonDB/actions/workflows/docs.yml/badge.svg)](https://github.com/HyunJoon-1019/CanonDB/actions/workflows/docs.yml)
+
+> **포트폴리오 공개 저장소** — 공개 API 헤더, 문서, 검증 테스트만 포함합니다.
+> 구현부(`src/`, `include/canondb/detail/`)는 공개하지 않으므로 이 저장소만으로는 빌드되지 않습니다.
+> 코드 리뷰나 상세 내용이 필요하시면 이슈로 남겨주세요.
+
+**C++20 고정 폭 임베디드 파일 RDBMS**
+
+8KB 페이지, MVCC 스냅샷 격리, ARIES WAL 복구, B+Tree 인덱스를 바닥부터 직접 설계한 단일 파일 데이터베이스입니다. 모든 컬럼이 **고정 폭**이라는 제약을 끝까지 유지해, 슬롯 주소를 산술 한 번으로 구합니다.
+
+```
+공개 헤더      4개     774줄
+내부 헤더     11개   1,194줄      ← 비공개
+구현부        12개   8,931줄      ← 비공개
+검증 테스트    2개   1,062줄      ← ctest 20 케이스, Debug · Release 전부 통과
+드라이버      4종                  Python (DB-API 2.0) · Node · JDBC 4.2 · ODBC 3.8
+```
+
+---
+
+## 왜 고정 폭인가
+
+가변 길이 컬럼(`VARCHAR`, `TEXT`)을 허용하면 슬롯 배열을 포기하고 슬롯 디렉터리와 오버플로 페이지 체인이 필요해집니다. CanonDB 는 그 반대를 택했습니다. 테이블마다 `row_stride` 가 하나로 고정되므로 슬롯 `s` 의 주소가 다음 한 줄입니다.
+
+```text
+slot_addr  = page_base + 40 + bitmap_bytes + s * row_stride
+row_stride = 24 (MvccHeader) + ceil(column_count / 8) + sum(col.storage_bytes)
+```
+
+슬롯 디렉터리도, 간접 참조도, 오버플로 체인도 없습니다.
+
+| SQL 타입 | 저장 크기 | 물리 표현 |
+|---|---|---|
+| `INT32` · `INT64` · `UINT64` | 4 · 8 · 8 B | 리틀 엔디언 정수 |
+| `FLOAT64` | 8 B | IEEE-754 `double` |
+| `BOOL` | 1 B | `0` / `1` |
+| `TIMESTAMP` | 8 B | UTC epoch 마이크로초 |
+| `UUID` | 16 B | raw 128-bit |
+| `CHAR(N)` | `2 + N` B | `uint16_t` 길이 접두 + N 바이트 (`1 <= N <= 4000`) |
+| `CLOB` · `BLOB` | **20 B** | 고정 폭 `LobRef` 포인터 |
+
+`VARCHAR` · `TEXT` · `VARBINARY` · `ANY` 와 암묵적 타입 변환은 **거부**합니다.
+
+### 대용량 객체를 고정 폭으로 다루기
+
+CLOB/BLOB 때문에 고정 폭 규칙을 깨지 않았습니다. 슬롯에 들어가는 것은 20바이트 `LobRef` 디스크립터뿐이고, 실제 바이트는 별도 `LobData` 페이지 체인에 있습니다.
+
+```cpp
+struct LobRef {
+    uint32_t first_page_id;   // LobData 체인 시작
+    uint64_t byte_length;     // 전체 길이
+    uint32_t crc32;           // 스트림 전체 CRC
+    uint32_t flags;
+};  // 정확히 20바이트
+```
+
+읽을 때 네 가지를 독립적으로 확인합니다 — 체인 순환, 청크별 CRC, 전체 길이 일치, 스트림 CRC. 하나라도 어긋나면 조용히 잘못된 바이트를 돌려주는 대신 오류가 납니다.
+
+---
+
+## 설계
+
+**MVCC 스냅샷 격리** — 모든 슬롯이 24바이트 `MvccHeader`(`xmin` / `xmax` / 이전 버전 링크)로 시작합니다. `UPDATE`/`DELETE` 충돌은 Lock Wait 없이 즉시 `WriteConflict` 로 실패합니다(First-Committer-Wins).
+
+**ARIES 3-pass 복구** — Analysis(커밋 여부 판정 및 CRC 깨진 WAL 꼬리 절단) → Redo(LSN 순서대로 전진) → Undo(미커밋 변경 역순 복원). 힙·B+Tree·카탈로그 변경이 **모두** WAL 을 거칩니다. 인덱스가 WAL 밖에 있으면 복구 후 인덱스만 어긋나는데, 그 경로를 막아두었습니다.
+
+**공간 회수** — 죽은 튜플 슬롯, 빈 `TupleData` 페이지, 빈 B+Tree 노드, 끊긴 LOB 체인을 `VACUUM` 이 프리 리스트로 회수하고, 파일 말미의 연속된 빈 페이지는 OS 파일 크기에서 물리 절단합니다. 인덱스 엔트리를 먼저 지운 뒤 슬롯을 비워 dangling RID 를 남기지 않습니다.
+
+200행 `CHAR(100)` 테이블에 전체 `UPDATE` 를 20회 돌리면 MVCC 구 버전이 4,000개 쌓입니다.
+
+```
+200행 삽입 후          :  56 KB
+전체 20회 UPDATE 후    : 632 KB
+VACUUM 후              :  56 KB   ← 슬롯 4,000 · 튜플 페이지 68 · 인덱스 페이지 8 회수, 72페이지 절단
+```
+
+**순수 C11 ABI** — [`canon_c.h`](include/canondb/canon_c.h) 는 공개 함수 전부 핸들 기반이고 C++ 예외가 경계를 넘지 않습니다. CI 가 매 푸시마다 이 헤더를 **진짜 C11 로 컴파일해** 계약이 깨지지 않았는지 검사합니다. Python · Node · JDBC · ODBC 드라이버가 모두 이 한 겹 위에 붙어 있습니다.
+
+**스레드 안전 임베디드** — `Database` 공개 API 는 단일 `recursive_mutex` 로 직렬화되고 하위 매니저가 각자 뮤텍스를 가집니다. 다중 스레드 트랜잭션 스트레스 테스트와 Clang ThreadSanitizer 잡이 CI 에 들어 있습니다. 동시성은 정확성 보장을 위한 것이고 처리량 확장을 위한 것이 아닙니다 — 프로세스 간 동시 쓰기는 지원하지 않습니다.
+
+---
+
+## 쓰는 모습
+
+```cpp
+#include "canondb/database.hpp"
+
+auto open = canondb::Database::Open("app.cdb");
+if (open.IsError()) return;                     // 예외를 던지지 않습니다
+auto db = std::move(open).Value();
+
+auto ddl = db->Execute(
+    "CREATE TABLE sensor ("
+    "  id INT64 PRIMARY KEY,"
+    "  tag CHAR(32) NOT NULL,"
+    "  reading FLOAT64,"
+    "  payload BLOB)");
+if (ddl.IsError()) return;
+
+auto begun = db->BeginTransaction();
+if (begun.IsError()) return;
+auto txn = std::move(begun).Value();
+
+const std::vector<canondb::Value> params{
+    int64_t{1}, std::string{"pump-A"}, 12.5,
+    canondb::BlobData{{0x89, 0x50, 0x4E, 0x47}}};
+
+if (db->Execute(txn, "INSERT INTO sensor VALUES (?, ?, ?, ?)", params).IsError()) {
+    (void)txn.Rollback();
+    return;
+}
+(void)txn.Commit();
+```
+
+오류는 전부 `Result<T>` 로 돌아옵니다. 모든 공개 함수가 `[[nodiscard]]` 라서 호출부가 실패를 조용히 무시할 수 없고, C ABI 경계를 넘길 때 예외가 문제되지 않습니다.
+
+위 예시는 이 저장소의 공개 헤더만으로 컴파일됩니다(링크는 구현부가 필요합니다). [verification/usage_example.cpp](verification/usage_example.cpp) 에 그대로 들어 있고, CI 가 매 푸시마다 문법 검사합니다.
+
+---
+
+## 문서
+
+| 문서 | 내용 |
+|---|---|
+| [docs/SPECIFICATION.md](docs/SPECIFICATION.md) | `.cdb` / `.cdb.wal` 바이트 오프셋, CRC-32 검증 범위, 컬럼 인코딩, MVCC 규약, 복구 절차, SQL 범위와 오류 코드 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 타입 시스템, 페이지 포맷, MVCC 와 WAL 복구 개요 |
+
+명세는 외부 도구가 그대로 파싱할 수 있을 만큼 바이트 단위로 적혀 있습니다. 실제로 [Canon Studio](https://github.com/HyunJoon-1019/CanonStudio) 의 헥스 인스펙터가 이 명세를 기준으로 페이지를 해석합니다.
+
+## 검증
+
+| 파일 | 내용 |
+|---|---|
+| [verification/test_canondb.cpp](verification/test_canondb.cpp) | 타입 거부, B+Tree 다단 분할, MVCC 격리, ARIES 복구, LOB 무결성, VACUUM 회수, BOM 처리, 스레드 스트레스 |
+| [verification/test_c_api.c](verification/test_c_api.c) | 순수 C 로 작성한 C ABI 계약 검증 |
+
+CI 는 `windows-latest` · `ubuntu-latest` · `macos-latest` 에서 Debug · Release 로 빌드하고 ctest 20 케이스를 돌립니다. Release 에서는 벤치마크와 Python 드라이버 테스트를, 별도 잡에서 Clang ThreadSanitizer 빌드를 추가로 실행합니다. **이 공개 저장소에는 구현부가 없어 위 테스트가 빌드되지 않습니다** — 설계와 검증 범위를 보여주기 위해 함께 올려두었습니다.
+
+---
+
+## 라이선스
+
+MIT — [LICENSE](LICENSE)
+
+<sub>공개 저장소의 코드는 열람과 기술 검토 목적으로 제공됩니다.</sub>

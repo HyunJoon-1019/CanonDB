@@ -1,0 +1,81 @@
+name: Headers
+
+# 공개 저장소에는 구현부(src/, include/canondb/detail/)가 없어 빌드로 확인할 수
+# 없는 것이 있다. 대신 공개 API 헤더가 혼자서도 성립하는지, C ABI 헤더가 진짜
+# C 로 컴파일되는지를 검사한다. 둘 다 깨져도 조용하다 — 구현부를 가진 쪽에서는
+# 다른 헤더가 먼저 포함돼 있어서 드러나지 않는다.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  self-containment:
+    name: Header self-containment (C++20)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile every public header on its own
+        run: |
+          set -u
+          fail=0
+          total=0
+          for h in $(find include -name '*.hpp' | sort); do
+            # 같은 헤더를 두 번 포함해 include guard 까지 함께 검증
+            printf '#include "%s"\n#include "%s"\nint main(){return 0;}\n' "$h" "$h" > tu.cpp
+            total=$((total+1))
+            if g++ -std=c++20 tu.cpp -Iinclude -Wall -Wextra -fsyntax-only 2> err.log; then
+              echo "  ok    $h"
+            else
+              echo "  FAIL  $h"
+              sed 's/^/          /' err.log
+              fail=1
+            fi
+          done
+          rm -f tu.cpp err.log
+          echo "---"
+          echo "검사한 헤더: $total"
+          exit $fail
+
+      - name: README usage example still matches the public API
+        run: |
+          g++ -std=c++20 -Iinclude -Wall -Wextra -fsyntax-only \
+              verification/usage_example.cpp
+
+  c-abi:
+    name: C ABI header is C-compatible (C11)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile canon_c.h as plain C
+        run: |
+          set -u
+          fail=0
+          for h in $(find include -name '*.h' | sort); do
+            printf '#include "%s"\n#include "%s"\nint main(void){return 0;}\n' "$h" "$h" > tu.c
+            if gcc -std=c11 tu.c -Iinclude -Wall -Wextra -Wpedantic -fsyntax-only 2> err.log; then
+              echo "  ok    $h"
+            else
+              echo "  FAIL  $h"
+              sed 's/^/          /' err.log
+              fail=1
+            fi
+          done
+          rm -f tu.c err.log
+          exit $fail
+
+      - name: No C++ leaked into the C ABI header
+        run: |
+          set -u
+          # extern "C" 로 감싼 선언 안에 C++ 전용 토큰이 들어오면 C 쪽 바인딩이 깨진다.
+          if grep -nE '\b(class|namespace|template|nullptr|std::)' include/canondb/canon_c.h \
+             | grep -vE '^\s*[0-9]+:\s*(//|\*|/\*)' \
+             | grep -vE '__cplusplus'; then
+            echo "C++ 전용 토큰이 C ABI 헤더에 있습니다."
+            exit 1
+          fi
+          echo "  ok    C++ 전용 토큰 없음"

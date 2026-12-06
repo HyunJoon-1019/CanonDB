@@ -1,0 +1,371 @@
+# CanonDB 상세 기술 명세 (Storage, Binary Layout & Transaction Specification)
+
+> 대상 버전: **CanonDB v0.2.0** (`FileHeaderPage::kFormatVersion = 2`, `WalManager::kVersion = 1`)  
+> 이 문서는 `.cdb` / `.cdb.wal` 바이너리 포맷의 정확한 바이트 오프셋, 체크섬(CRC-32) 검증 범위, 고정 폭 컬럼 인코딩, MVCC 동시성 제어, 원자적 커밋 및 크래시 복구 규약을 정의합니다. 외부 툴(예: **Canon Studio** 페이지·헥스 인스펙터) 연동 시 본 명세를 기준으로 파싱할 수 있습니다.
+
+---
+
+## 1. 공통 바이너리 규약
+
+| 항목 | 규약 |
+| :--- | :--- |
+| 데이터 파일 | `<db_path>` (권장 확장자 `.cdb`) |
+| WAL 파일 | `<db_path>.wal` (예: `app.cdb.wal`) |
+| 페이지 크기 (`kPageSize`) | **8,192 bytes** (8 KB 고정). 데이터 파일 크기는 항상 `8,192`의 정수배여야 함 |
+| 무효 페이지 ID (`kInvalidPageId`) | `0xFFFFFFFF` (`uint32_t`) |
+| 무효 트랜잭션 ID (`kInvalidTxnId`) | `0` (`uint64_t`) |
+| 엔디언 (Endianness) | 모든 정수(`uint16/32/64`, `int32/64`) 및 `FLOAT64`(IEEE-754 `double` 비트열)은 **Little-Endian**. 단, `UUID` 16바이트는 표준 바이트 순서 유지 |
+| 체크섬 알고리즘 | IEEE 802.3 CRC-32 (`kPolynomial = 0xEDB88320`, 초기값 `0`, 입출력 반전 XOR `0xFFFFFFFF`) |
+
+---
+
+## 2. 데이터 파일(`.cdb`) 페이지 타입 및 구조
+
+모든 페이지는 `page_id * 8192` 오프셋에서 시작하며, Page 0을 제외한 각 페이지는 첫 바이트(`+0`)에 `PageType`을 가집니다.
+
+```text
+PageType (uint8_t):
+  0 = Invalid
+  1 = FileHeader     (Page 0 고정)
+  2 = Catalog        (스키마·인덱스 카탈로그 체인)
+  3 = TupleData      (고정 스트라이드 MVCC 튜플 슬롯 페이지)
+  4 = BTreeInternal  (B+Tree 내부 라우팅 노드)
+  5 = BTreeLeaf      (B+Tree 리프 노드)
+  6 = Free           (프리 리스트 반환 페이지: +0=6, +4..7=next_free_page_id)
+  7 = LobData        (CLOB / BLOB 대용량 오버플로우 청크 체인)
+```
+
+### 2.1 Page 0: `FileHeaderPage`
+
+C++ 구조체 자연 정렬(8바이트 정렬) 기준 **`sizeof(FileHeaderPage) == 56 bytes`**(필드 52B + 구조체 말미 패딩 4B)이며, Page 0의 `+56 .. +8191` 구간은 `0x00`으로 패딩됩니다.
+
+| 오프셋 | 크기 | 필드명 | 타입 | 설명 |
+| :--- | :--- | :--- | :--- | :--- |
+| `+0` | 4B | `magic` | `char[4]` | `'C','N','D','B'` (`"CNDB"`) |
+| `+4` | 4B | `version` | `uint32_t` | 포맷 버전 (`2`; `CHAR` 길이 접두가 1B→2B로 확장됨. v1 파일 오픈 시 전용 버전 오류 반환) |
+| `+8` | 4B | `page_size` | `uint32_t` | `8192` |
+| `+12` | 4B | `page_count` | `uint32_t` | `.cdb` 파일의 총 페이지 수 (초기값 `1`) |
+| `+16` | 4B | `catalog_page_id` | `uint32_t` | 첫 번째 Catalog 페이지 ID (없으면 `0xFFFFFFFF`) |
+| `+20` | 4B | `next_table_id` | `uint32_t` | 다음에 할당될 `table_id` (초기값 `1`) |
+| `+24` | 4B | `next_index_id` | `uint32_t` | 다음에 할당될 `index_id` (초기값 `1`) |
+| `+28` | 4B | `free_page_head` | `uint32_t` | 단방향 `PageType::Free` 프리 리스트 헤드 (`0xFFFFFFFF`면 비어 있음) |
+| `+32` | 8B | `next_txn_id` | `uint64_t` | 단조 증가 트랜잭션 ID 시퀀스 (초기값 `1`) |
+| `+40` | 8B | `checkpoint_lsn` | `uint64_t` | 마지막 체크포인트 LSN (초기값 `0`) |
+| `+48` | 4B | `crc32` | `uint32_t` | 헤더 체크섬 |
+| `+52` | 4B | `(struct padding)` | `uint8_t[4]` | 자연 정렬 패딩 (`0x00`) |
+| `+56` | 8,136B | `(zero fill)` | — | Page 0 잔여 공간 (`0x00`) |
+
+- **체크섬 덮는 범위 (`FileHeaderPage::crc32`)**:
+  `crc32` 필드(`+48..+51`)를 `0x00000000`으로 치환한 상태에서 `FileHeaderPage` 전체(`+0 .. +sizeof(FileHeaderPage)-1`, 즉 **56바이트**)를 대상으로 계산합니다. Page 0의 `+56..+8191` 영역은 체크섬 범위에 포함되지 않습니다.
+
+---
+
+### 2.2 `Catalog` 페이지 (`PageType = 2`)
+
+카탈로그(`TableEntry` 및 `IndexMeta` 직렬화 바이트열 `blob`)는 단일 페이지 최대 `8,172 bytes` 청크 단위로 분할되어 단방향 연결 리스트를 이룹니다.
+
+#### `CatalogPageHeader` (20 bytes)
+
+| 오프셋 | 크기 | 필드명 | 타입 | 설명 |
+| :--- | :--- | :--- | :--- | :--- |
+| `+0` | 1B | `page_type` | `uint8_t` | `2` (`PageType::Catalog`) |
+| `+1` | 3B | `reserved0` | `uint8_t[3]` | `0` |
+| `+4` | 4B | `next_page_id` | `uint32_t` | 다음 카탈로그 페이지 ID (끝이면 `0xFFFFFFFF`) |
+| `+8` | 4B | `chunk_bytes` | `uint32_t` | 이 페이지에 기록된 청크 길이 (`<= 8172`) |
+| `+12` | 4B | `total_bytes` | `uint32_t` | 전체 카탈로그 `blob` 총 바이트 길이 |
+| `+16` | 4B | `crc32` | `uint32_t` | 청크 페이로드 CRC-32 |
+| `+20` | `chunk_bytes` | `chunk_payload` | `uint8_t[]` | 카탈로그 직렬화 데이터 |
+
+- **체크섬 덮는 범위 (`CatalogPageHeader::crc32`)**:
+  오프셋 `+20`부터 `+20 + chunk_bytes - 1`까지의 **청크 페이로드(`chunk_bytes` bytes)** 만 검증합니다. (헤더 자체는 `page_type == 2` 및 `20 + chunk_bytes <= 8192` 범위 체크와 WAL 프레임 CRC로 보호됩니다.)
+- **직렬화 `blob` 포맷**:
+  `next_table_id(4)` + `next_index_id(4)` + `table_count(4)` -> 각 테이블(`table_id(4)`, `first_page_id(4)`, `last_page_id(4)`, `name(len2 + bytes)`, `col_count(2)` -> 각 컬럼 `name(len2 + bytes)`, `type(1)`, `flags(1: bit0=NOT NULL, bit1=PK, bit2=UNIQUE)`, `char_len(2)`) -> `index_count(4)` -> 각 인덱스(`index_id(4)`, `table_id(4)`, `col_idx(2)`, `key_type(1)`, `is_unique(1)`, `key_bytes(2)`, `root_page_id(4)`, `name(len2 + bytes)`).
+
+---
+
+### 2.3 `TupleData` 페이지 (`PageType = 3`) & 레코드 구조
+
+가변 슬롯 포인터 테이블(Line Pointer Array) 없이 **고정 스트라이드(`row_stride`) 직접 산술 오프셋** 방식을 사용합니다.
+
+#### `TuplePageHeader` (40 bytes)
+
+| 오프셋 | 크기 | 필드명 | 타입 | 설명 |
+| :--- | :--- | :--- | :--- | :--- |
+| `+0` | 1B | `page_type` | `uint8_t` | `3` (`PageType::TupleData`) |
+| `+1` | 3B | `reserved0` | `uint8_t[3]` | `0` |
+| `+4` | 4B | `table_id` | `uint32_t` | 소유 테이블 ID |
+| `+8` | 8B | `page_lsn` | `uint64_t` | 페이지 LSN 필드 (현재 WAL 델타는 LSN 시퀀스 별도 추적) |
+| `+16` | 4B | `page_id` | `uint32_t` | 자기 페이지 ID |
+| `+20` | 4B | `next_page_id` | `uint32_t` | 테이블 내 다음 데이터 페이지 (`0xFFFFFFFF` = 끝) |
+| `+24` | 4B | `prev_page_id` | `uint32_t` | 테이블 내 이전 데이터 페이지 (`0xFFFFFFFF` = 처음) |
+| `+28` | 2B | `row_stride` | `uint16_t` | 테이블 1행 고정 바이트 크기 |
+| `+30` | 2B | `capacity` | `uint16_t` | 페이지당 최대 수용 슬롯 수 |
+| `+32` | 2B | `alive_count` | `uint16_t` | 현재 점유(`occupied`) 슬롯 수 |
+| `+34` | 2B | `bitmap_bytes` | `uint16_t` | `ceil(capacity / 8)` |
+| `+36` | 4B | `reserved1` | `uint32_t` | `0` |
+
+#### 페이지 내부 구획 및 슬롯 수 용량 계산
+
+```text
++0                  +40                 +40 + bitmap_bytes                        8192
+| TuplePageHeader   | Occupancy Bitmap  | Slot 0 | Slot 1 | ... | Slot (cap-1) | Pad |
+|    (40 bytes)     |  (bitmap_bytes)   | <---------- cap * row_stride -------->     |
+```
+
+- 슬롯 점유 비트맵: 슬롯 `s` 점유 비트는 `page[40 + (s >> 3)] & (1 << (s & 7))`
+- 슬롯 `s` 주소: `40 + bitmap_bytes + s * row_stride`
+- 페이지 수용량 불변식: `bitmap_bytes + capacity * row_stride <= 8,152` (단일 튜플 최대 `row_stride <= 8,151 bytes`, 초과 시 페이지 할당 거부).
+
+#### 단일 레코드(`row_stride` bytes) 구조
+
+```text
+row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
+  - null_bitmap_bytes = ceil(column_count / 8)
+  - payload_bytes     = sum(col.storage_bytes)
+```
+
+1. **`MvccHeader` (24 bytes, 오프셋 `+0 .. +23`)**:
+   - `+0..7` (8B): `xmin` (`uint64_t`) — 생성 트랜잭션 ID
+   - `+8..15` (8B): `xmax` (`uint64_t`) — 삭제 또는 구버전 만료 트랜잭션 ID (유효 행은 `0`)
+   - `+16..19` (4B): `prev_page_id` (`uint32_t`) — `UPDATE` 시 이전 버전 페이지 ID (`0xFFFFFFFF` = 없음)
+   - `+20..21` (2B): `prev_slot_idx` (`uint16_t`) — `UPDATE` 시 이전 버전 슬롯 인덱스
+   - `+22..23` (2B): `flags` (`uint16_t`, 예약 `0`)
+2. **NULL Bitmap (`+24 .. +24 + null_bitmap_bytes - 1`)**:
+   - 컬럼 `i`의 NULL 비트는 `null_bmap[i >> 3] & (1 << (i & 7))` (`1` = `NULL`, `0` = non-NULL).
+   - `NULL`인 경우 해당 컬럼의 payload 슬롯은 `0x00`으로 채워집니다.
+3. **Column Payload (`payload_bytes` bytes)**:
+   - 스키마 정의 순서대로 패딩 없이 밀집 배치되며, 각 컬럼의 `byte_offset`이 고정됩니다.
+
+---
+
+### 2.4 B+Tree 인덱스 페이지 (`PageType = 4, 5`)
+
+모든 B+Tree 노드는 **8,192 bytes** 페이지를 사용하며 **24바이트 고정 헤더**로 시작합니다.
+
+#### `BTreeNodeHeader` (24 bytes)
+
+| 오프셋 | 크기 | 필드명 | 타입 | 설명 |
+| :--- | :--- | :--- | :--- | :--- |
+| `+0` | 1B | `page_type` | `uint8_t` | `4` (`BTreeInternal`) 또는 `5` (`BTreeLeaf`) |
+| `+1` | 1B | `is_leaf` | `uint8_t` | `1` (Leaf) / `0` (Internal) |
+| `+2` | 2B | `key_size` | `uint16_t` | 인덱스 컬럼 `storage_bytes` |
+| `+4` | 2B | `key_count` | `uint16_t` | 현재 저장된 엔트리 수 |
+| `+6` | 2B | `max_keys` | `uint16_t` | 노드당 최대 엔트리 수 |
+| `+8` | 4B | `next_leaf` | `uint32_t` | Leaf: 우측 형제 리프 페이지 ID (없으면 `0xFFFFFFFF`) |
+| `+12` | 4B | `child0` | `uint32_t` | Internal: 첫 번째 구분 키보다 작은 서브트리의 왼쪽 자식 페이지 ID |
+| `+16` | 8B | `reserved` | `uint64_t` | `0` |
+
+- **Leaf 엔트리 (`key_size + 6` bytes, 오프셋 `24 + idx * (key_size + 6)`)**:
+  `[encoded_key (key_size B)] + [rid.page_id (4B LE)] + [rid.slot_idx (2B LE)]`
+  `max_keys = (8192 - 24) / (key_size + 6)`
+- **Internal 엔트리 (`key_size + 10` bytes, 오프셋 `24 + idx * (key_size + 10)`)**:
+  `[encoded_key (key_size B)] + [tie_rid.page_id (4B LE)] + [tie_rid.slot_idx (2B LE)] + [right_child (4B LE)]`
+  `max_keys = (8192 - 24) / (key_size + 10)`
+- **복합 키 순서 (`(key, RID)`)**:
+  중복 키(Non-Unique 인덱스 또는 MVCC 다중 버전)도 오버플로우 체인 없이 `CompareEncodedKeys` 1차 비교 + `(rid.page_id, rid.slot_idx)` 2차 tie-break로 엄격한 전순서를 유지합니다.
+
+---
+
+### 2.5 `LobData` 페이지 (`PageType = 7`) & 인라인 `LobRef` (`20 bytes`)
+
+대용량 UTF-8 텍스트(`CLOB`)와 순수 바이너리(`BLOB`)를 수용하면서도 `TupleData`의 고정 `row_stride` 아키텍처를 유지하기 위해 **고정 20B 인라인 포인터 + 연결 8KB 청크 페이지** 구조를 사용합니다.
+
+#### 인라인 `LobRef` (20 bytes, 튜플 페이로드 내 고정 배치)
+
+| 오프셋 | 크기 | 필드명 | 설명 |
+| :--- | :--- | :--- | :--- |
+| `+0` | 4B | `first_page_id` | 첫 번째 `LobData` 페이지 ID (`byte_length == 0`이면 `0xFFFFFFFF`, 추가 페이지 할당 없음) |
+| `+4` | 8B | `byte_length` | 전체 LOB 객체의 정확한 바이트 크기 (`uint64_t` LE) |
+| `+12` | 4B | `crc32` | 전체 LOB 바이트 스트림의 IEEE CRC-32 |
+| `+16` | 4B | `flags` | 예약 (`0`) |
+
+#### `LobPageHeader` (20 bytes) + 청크 페이로드 (`<= 8,172 bytes`)
+
+| 오프셋 | 크기 | 필드명 | 설명 |
+| :--- | :--- | :--- | :--- |
+| `+0` | 1B | `page_type` | `7` (`PageType::LobData`) |
+| `+1` | 1B | `lob_kind` | `9` (`CLOB`) 또는 `10` (`BLOB`) |
+| `+2` | 2B | `flags` | `0` |
+| `+4` | 4B | `next_page_id` | 다음 청크 페이지 ID (끝이면 `0xFFFFFFFF`) |
+| `+8` | 4B | `chunk_bytes` | 현재 페이지 페이로드 길이 (`<= 8172`) |
+| `+12` | 4B | `chunk_crc32` | 현 청크 페이로드(`+20 .. +20+chunk_bytes-1`) CRC-32 |
+| `+16` | 4B | `reserved` | `0` |
+
+- **무결성 검증 & 회수**: 읽기(`TupleHeap::ReadLob`) 시 모든 청크의 `chunk_crc32`, 순환 참조 여부, 전체 길이(`== LobRef::byte_length`), 전체 스트림 `LobRef::crc32`를 검증합니다. 모든 `LobData` 페이지 초기 쓰기는 `WalRecordType::PageInit`(`6`)으로 `old_bytes` 생략 기록되어 WAL 증폭 없이 1배수로 로깅되며, `ROLLBACK`·크래시 복구 Undo·스냅샷 안전 `UPDATE`/`DELETE` 커밋 및 `DROP TABLE`/`Checkpoint` 시 `free_page_head` 프리 리스트로 즉시 회수되어 재사용됩니다.
+
+---
+
+## 3. WAL 파일(`.cdb.wal`) 포맷 & 체크섬 범위
+
+### 3.1 WAL 파일 헤더 (`16 bytes`)
+
+| 오프셋 | 크기 | 필드명 | 값 / 설명 |
+| :--- | :--- | :--- | :--- |
+| `+0` | 4B | `magic` | `'C','N','W','L'` (`"CNWL"`) |
+| `+4` | 4B | `version` | `1` (`uint32_t` LE) |
+| `+8` | 8B | `reserved` | `0` (`uint64_t` LE) |
+
+### 3.2 WAL 레코드 프레임 (`8 + payload_len` bytes)
+
+```text
+|<-------- Frame Header (8B) -------->|<--------------------- Payload (payload_len B) ---------------------->|
+| payload_len (4B) |   crc32 (4B)    | lsn(8) | txn_id(8) | type(1) | page_id(4) | offset(2) | data_len(2) | old[len] | new[len] |
+                                      ^                                                                                         ^
+                                      |<---------------------------------- CRC-32 계산 범위 ------------------------------------>|
+```
+
+- **메타 필드 크기 (`25 bytes` 고정)** + 가변 페이로드:
+  - `PageDelta`: `payload_len = 25 + 2 * data_len` (범위: `25 <= payload_len <= 16,409`)
+  - `PageInit`: `payload_len = 25 + data_len` (`old_bytes` 생략, 최대 `8,217`)
+  - `BeginTxn` / `CommitTxn` / `AbortTxn` / `Checkpoint` / `FreePage`: `data_len = 0` (`payload_len = 25`, 총 프레임 `33 bytes`)
+  - `type` (`WalRecordType`): `1 = BeginTxn`, `2 = CommitTxn`, `3 = AbortTxn`, `4 = PageDelta`, `5 = Checkpoint`, `6 = PageInit`, `7 = FreePage`
+  - `BeginTxn` / `CommitTxn` / `AbortTxn` / `Checkpoint`: `page_id = 0xFFFFFFFF`, `offset = 0`, `data_len = 0` (`payload_len = 25`, 총 프레임 `33 bytes`)
+  - `PageDelta`: 변경 전 이미지 `old_bytes[data_len]`과 변경 후 이미지 `new_bytes[data_len]`을 모두 포함해 단일 레코드로 Redo와 Undo를 모두 지원 (`offset + data_len <= 8192`).
+  - `PageInit`: 방금 할당된 0-초기화 페이지(`LobData` 등)의 `new_bytes[8192]`만 기록해 2배 WAL 증폭을 제거하며, Undo 시 페이지를 `Free` 리스트로 반환합니다.
+  - `FreePage`: 프리 리스트로 반환된 `page_id`를 기록해 크래시 복구 시 프리 리스트 일관성을 보존합니다.
+- **체크섬 덮는 범위 (WAL Frame `crc32`)**:
+  프레임 헤더의 `crc32`는 **바로 뒤의 페이로드 전체(`lsn` 시작 바이트부터 레코드 페이로드 끝까지 `payload_len` bytes)** 를 검증합니다. 프레임 헤더 앞 4바이트(`payload_len`)는 재구동 시 타입별 길이 공식(`25 + 2*data_len` 또는 `25 + data_len`)과 범위 교차 검증으로 손상을 탐지합니다.
+- **참고 (데이터 페이지 내장 CRC)**: `TupleData` 및 `BTree*` 페이지 자체에는 별도 8KB 페이지 CRC가 없으며, 모든 페이지 수정이 `PageDelta` 프레임 CRC-32로 기록·검증됩니다.
+
+---
+
+## 4. 지원 컬럼 타입 및 엄격 바인딩 규약
+
+가변 길이 모호 타입(`VARCHAR`, `TEXT`, `VARBINARY`, `ANY`)은 SQL 파서(`ParseColumnType`)와 C++ API 모두에서 거부하며, `CHAR(N)`(최대 4,000B 고정)과 명시적 대용량 타입(`CLOB`, `BLOB`)만 지원합니다.
+
+| SQL 타입 | `ColumnType` 코드 | 고정 저장 크기 (`storage_bytes`) | 디스크 표현 (`Payload` 내) | 엄격 타입 / 검증 규칙 |
+| :--- | :--- | :--- | :--- | :--- |
+| `INT32` | `1` | `4 bytes` | Little-Endian `int32_t` | 부호 있는 32비트 정수 리터럴만 허용 (`-2^31 .. 2^31-1`). 실수·문자열 거부 |
+| `INT64` | `2` | `8 bytes` | Little-Endian `int64_t` | 정수 리터럴만 허용. 실수·문자열 거부 |
+| `UINT64` | `3` | `8 bytes` | Little-Endian `uint64_t` | `>= 0` 정수 리터럴만 허용. 음수 시 `TYPE_MISMATCH` |
+| `FLOAT64` | `4` | `8 bytes` | Little-Endian IEEE-754 `double` (64-bit `bit_cast`) | 부동소수점(`double`) 바인딩. C++ `BindExprToColumn`에서 `LiteralFloat`만 허용 (`LiteralInt` 거부) |
+| `BOOL` | `5` | `1 byte` | `0x00` (`false`) / `0x01` (`true`) | `true`/`false` 불리언 리터럴만 허용. `0`/`1` 정수 거부 |
+| `TIMESTAMP` | `6` | `8 bytes` | Little-Endian `int64_t` (`UTC epoch_us`) | `TIMESTAMP '...'` 또는 ISO-8601 문자열 리터럴 파싱 (UTC 마이크로초 정밀도) |
+| `UUID` | `7` | `16 bytes` | 16-byte Binary (Big-Endian 표준 옥텟 순서) | `UUID '...'` 또는 36자 표준 하이픈 UUID(`8-4-4-4-12`) 문자열 엄격 검증 |
+| `CHAR(N)` | `8` | `2 + N bytes` (`1 <= N <= 4000`) | `+0..1`: 실제 바이트 길이 `len` (`uint16_t` LE)<br>`+2..+N+1`: UTF-8 바이트 (잔여 `0x00` 패딩) | UTF-8 바이트 길이 `> N`이면 무음 절삭 없이 `VALUE_TOO_LONG` (`7`) 반환. 인덱스/PK 최대 `256B` (`N <= 254`, B+Tree 30-way 이상 팬아웃 보장) |
+| `CLOB` | `9` | `20 bytes` (인라인 `LobRef`) | `LobRef` + `LobData` 페이지 체인 (UTF-8) | 대용량 UTF-8 텍스트 (`CLOB '...'` 또는 `'...'` / `canon_bind_clob`). 인덱스/`BLOB` 변환 불가 |
+| `BLOB` | `10` | `20 bytes` (인라인 `LobRef`) | `LobRef` + `LobData` 페이지 체인 (Binary) | 순수 바이너리 (`X'...'` / `BLOB '...'` / `canon_bind_blob`). 문자열/정수 암묵 변환 거부 |
+
+- **제약 조건**: 컬럼 단위 `NOT NULL`, `PRIMARY KEY` (자동 `NOT NULL` + `UNIQUE` + B+Tree 인덱스 `__pk_<table>_<col>` 생성), `UNIQUE` (자동 B+Tree 인덱스 `__uniq_<table>_<col>` 생성). `CLOB`/`BLOB` 및 `storage_bytes > 256`인 `CHAR` 컬럼에는 인덱스를 생성할 수 없습니다(최소 30-way 이상의 B+Tree 팬아웃 유지).
+
+---
+
+## 5. 원자적 커밋 · 크래시 복구 · 체크포인트
+
+### 5.1 WAL-before-Evict 및 Write-Ahead 규약
+
+1. 모든 힙 삽입/갱신/삭제(`TupleHeap::ApplyPageDeltaWithWal`), B+Tree 노드 변경(`BTreeIndex::PersistNodeWithWal`), 카탈로그 저장(`Catalog::Save`)은 **버퍼 풀 메모리를 수정하기 전 또는 동시에** `TxnManager::RecordUndo`와 `WalManager::LogPageDelta`를 호출합니다.
+2. `BufferPoolManager::AcquireVictimFrame`은 Dirty 페이지를 디스크에 내리기(evict) 직전 반드시 `wal_->Flush(false)`를 호출해 해당 페이지 변경 WAL 레코드가 먼저 `.cdb.wal`에 도달하도록 보장합니다(WAL 프로토콜 준수).
+
+### 5.2 원자적 커밋과 트랜잭션 라이프사이클
+
+- **커밋 (`TxnManager::Commit`)**:
+  1. `WalManager::LogCommit(txn_id, sync_wal)` 호출 -> `CommitTxn` 프레임을 `pending_buf_`에 적재하고 즉시 파일 디스크립터로 write.
+  2. `DbConfig::sync_wal_on_commit == true`(기본값)이면 `FlushFileBuffers`(Windows) 또는 `fsync`(POSIX)로 WAL을 영속 매체까지 동기화합니다.
+  3. WAL flush 성공 후 인메모리 상태를 `TxnState::Committed`로 전이하고 `undo_log`를 해제합니다. 따라서 **크래시 시 WAL에 유효한 `CommitTxn` 프레임이 완전히 기록·체크섬 통과되었느냐**가 커밋 여부의 단일 기준(Commit Point)이 됩니다.
+- **실행 중 롤백 (`TxnManager::Rollback` / `ROLLBACK`)**:
+  1. 트랜잭션의 `undo_log`를 **역순(`rbegin -> rend`)** 으로 순회하며 버퍼 풀의 대상 페이지 오프셋에 `old_bytes`를 복원하고 Dirty 마킹합니다.
+  2. `AbortTxn` WAL 프레임을 기록하고 상태를 `Aborted`로 변경합니다. DDL 롤백 가능성이 있으므로 카탈로그를 재로드(`catalog->Load()`)합니다.
+- **Auto-Commit vs 명시적 트랜잭션**:
+  - `BEGIN` / `Database::BeginTransaction()` 밖의 `Database::Execute()`는 단일 문 단위 Auto-Commit으로 동작하며, 실패 시 해당 문장 전체가 즉시 `Rollback`됩니다.
+  - 명시적 트랜잭션 내 문장이 실패할 경우 해당 에러가 호출자에게 반환되며, 트랜잭션 자체는 활성 상태로 남아 사용자가 `ROLLBACK`하거나(`~Transaction()` 소멸 시 자동 롤백) 다른 작업을 이어갈 수 있습니다.
+
+### 5.3 ARIES 스타일 3단계 크래시 복구 (`Database::Open` -> `RecoverFromWal`)
+
+비정상 종료 후 재오픈 시 `Database::Open()`은 버퍼 풀과 카탈로그를 로드하기 전에 다음 절차를 실행합니다:
+
+1. **WAL 테일 검증 및 손상 테일 절단 (`WalManager::ReadAndRecover`)**:
+   - `CNWL` 매직과 버전(`1`) 확인 후, 오프셋 `16`부터 순차적으로 프레임을 읽습니다.
+   - 헤더 미달(`< 8B`), `payload_len` 범위 초과, 페이로드 미달, CRC-32 불일치, `25 + 2*data_len != payload_len` 중 하나라도 만나면 그 직전 프레임 끝(`valid_bytes`)까지만 유효 로그로 채택하고 `std::filesystem::resize_file`로 **불완전/손상된 WAL 테일을 절단**(`truncated_corrupt_tail = true`)합니다.
+2. **Pass 1 — Analysis & 용량 확보**:
+   - 유효 레코드를 스캔하여 `CommitTxn`이 존재하는 `committed` 트랜잭션 집합을 구성하고, `PageDelta` / `PageInit`이 참조한 최대 `page_id + 1`만큼 `.cdb` 파일을 0-초기화 확장(`DiskManager::EnsurePageCapacity`)합니다.
+3. **Pass 2 — Redo (순방향 LSN)**:
+   - 모든 `PageDelta` / `PageInit` / `FreePage` 레코드를 순방향으로 재적용합니다. (`free_pages` 추적 갱신 포함)
+4. **Pass 3 — Undo (역방향 LSN)**:
+   - 전체 레코드를 역순으로 훑어 **`txn_id`가 `committed` 집합에 없는(`Uncommitted` / `Aborted`)** `PageDelta`의 `old_bytes`를 복원하고, 미커밋 `PageInit` 페이지는 프리 리스트 집합에 반환합니다. 이후 `DiskManager::RebuildFreeList`로 `free_page_head` 체인을 디스크에 재구성합니다.
+5. **동기화 및 새 세션 시작**:
+   - `disk.Sync()`로 `.cdb`를 디스크에 내리고, `FileHeaderPage::next_txn_id`가 `replay.max_txn_id + 1` 이상이 되도록 보정한 뒤, `.cdb.wal`을 초기 16B 헤더 상태로 리셋(`wal.Reset()`)합니다.
+
+### 5.4 체크포인트 & 정상 종료
+
+- `Database::Checkpoint()`: 버퍼 풀의 모든 Dirty 페이지를 `.cdb`에 기록·`FlushFileBuffers`/`fsync` 동기화(`BufferPoolManager::FlushAllDirty`)합니다. 활성 세션 트랜잭션이 없으면 `.cdb.wal`을 절단 리셋하고, 활성 세션 트랜잭션이 있으면 WAL을 `fsync` 플러시만 수행합니다.
+- `Database::Close()`: 미커밋 세션 트랜잭션이 남아 있으면 자동 롤백한 뒤, Dirty 페이지 전체 플러시 및 WAL 리셋 후 파일 핸들을 닫습니다.
+
+---
+
+## 6. 동시 접근 모델 & 격리 수준 (Concurrency & MVCC)
+
+### 6.1 프로세스 내 스레드 안전성 (`Thread-Safe Embedded`)
+
+| 컴포넌트 | 동기화 수단 | 동작 설명 |
+| :--- | :--- | :--- |
+| `Database` 공개 API | `std::recursive_mutex` (`Impl::mu`) | `Execute`, `BeginTransaction`, `CommitTxn`, `RollbackTxn`, `Checkpoint`, `Stats`, `TableNames`, `GetTableSchema`, `Close` 진입 시 락 획득 |
+| 하위 스토리지 매니저 | 개별 `std::mutex` | `DiskManager::io_mu_`, `WalManager::mu_`, `BufferPoolManager::mu_`, `TxnManager::mu_` 보유 |
+
+- 다수의 `Transaction` 핸들이 동시에 생성되어 **각자의 스냅샷(Snapshot)** 을 유지한 채 읽기/쓰기를 교차 실행(`Execute(tx1, ...)` / `Execute(tx2, ...)`)할 수 있습니다. 문장 실행(`Database::Execute`)은 `Impl::mu`(`std::recursive_mutex`)로 직렬화되며, 동시성은 스냅샷 격리와 스레드 안전성을 보장하기 위한 것이고 읽기 병렬 처리량 확장을 목적으로 하지 않습니다.
+
+### 6.2 Snapshot Isolation & First-Committer-Wins
+
+- **스냅샷 정의 (`TxnManager::Begin`)**:
+  `snap.xmax = tid` (시작 시 발급받은 자신의 ID), `snap.active_at_start` = 시작 시점에 진행 중(`Active`)이던 다른 `txn_id` 집합.
+- **가시성 판정 (`TxnManager::IsVisible`)**:
+  튜플 버전이 보이려면 다음 두 조건을 모두 만족해야 합니다:
+  1. `IsTxnVisible(hdr.xmin)` == `true`
+  2. `IsTxnVisible(hdr.xmax)` == `false` (삭제/만료 트랜잭션이 아직 보이지 않거나 롤백됨)
+  여기서 `IsTxnVisible(xid)`는 `xid == self_txn_id`이거나, `xid < snap.xmax && xid ∉ snap.active_at_start && GetState(xid) == Committed`일 때만 `true`입니다.
+- **쓰기 충돌 감지 (`TxnManager::CheckWritable`)**:
+  `UPDATE` / `DELETE` 시 대상 행의 `hdr.xmax`를 검사해 아래 경우 즉시 `ErrorCode::WriteConflict` (`10`)를 반환합니다:
+  - 현재 트랜잭션이 이미 수정/삭제한 행
+  - 다른 활성(`Active`) 트랜잭션이 수정/삭제 중인 행 (Lock Wait 대신 즉시 Fail-Fast)
+  - 현재 스냅샷 시작 이후에 다른 트랜잭션(`hdr.xmax >= snap.xmax` 또는 `hdr.xmax ∈ snap.active_at_start`)이 먼저 커밋하여 만료시킨 행 (**First-Committer-Wins**)
+- **Unique / Primary Key 동시 삽입 보호**:
+  `CheckUniqueConstraints`는 스냅샷상 보이는 키뿐 아니라 **다른 활성(미커밋) 트랜잭션이 삽입해 둔 키(`state == Active && xmax == 0`)** 도 충돌로 간주해 `UniqueViolation`을 반환합니다.
+
+### 6.3 프로세스 간 동시 접근 (File Sharing 정책)
+
+- **Windows**: `.cdb`와 `.cdb.wal` 모두 `CreateFileW(..., GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, ...)`로 열립니다. 즉, 하나의 프로세스가 쓰기 모드로 연 동안 다른 프로세스의 쓰기 오픈은 OS 수준에서 차단되며 읽기 공유만 허용됩니다.
+- **Linux / macOS**: `open(..., O_RDWR | O_CREAT, 0644)`를 사용하며 별도 커널 Advisory Lock(`flock`/`fcntl`)을 걸지 않습니다. 동일 `.cdb` 파일에 대한 다중 프로세스 동시 쓰기는 지원하지 않으며, **단일 프로세스 내 멀티스레드 / 단일 데몬 프로세스(예: Canon Studio 호스트)에서 여는 임베디드 모델**을 전제로 합니다.
+
+---
+
+## 7. SQL 범위 및 에러 코드 체계
+
+### 7.1 지원 SQL 문법 요약
+
+- **DDL**: `CREATE TABLE [IF NOT EXISTS] <tbl> (<col> <TYPE> [NOT NULL] [PRIMARY KEY] [UNIQUE], ...)`, `CREATE [UNIQUE] INDEX <idx> ON <tbl> (<col>)`, `DROP TABLE [IF EXISTS] <tbl>`
+- **DML**: `INSERT INTO <tbl> [(cols...)] VALUES (...), ...`, `UPDATE <tbl> SET col = lit, ... [WHERE ...]`, `DELETE FROM <tbl> [WHERE ...]`
+- **질의**: `SELECT [* | cols | AGG(...)] FROM <tbl> [alias] [INNER JOIN <tbl2> [alias2] ON <cond>] [WHERE <pred>] [GROUP BY <cols>] [ORDER BY <col> [ASC|DESC]] [LIMIT <n>]`, `EXPLAIN <SELECT ...>`
+  - 지원 집계 함수: `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`
+  - 지원 연산자: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`
+- **트랜잭션 제어**: `BEGIN`, `COMMIT`, `ROLLBACK`
+
+### 7.2 표준 상태/에러 코드 (`ErrorCode` / `canon_status_t`)
+
+| 코드 | 이름 | 주요 발생 상황 |
+| :--- | :--- | :--- |
+| `0` | `Ok` / `CANON_OK` | 성공 |
+| `1` | `InvalidArgument` | 빈 경로, 컬럼 개수 불일치, 페이지 용량 초과 |
+| `2` | `IoError` | 파일 오픈/읽기/쓰기/동기화 실패 |
+| `3` | `CorruptedData` | 매직 불일치, 페이지 크기 정렬 오류, 헤더/카탈로그 CRC 불일치 |
+| `4` | `NotFound` | 존재하지 않는 테이블/컬럼/페이지 |
+| `5` | `AlreadyExists` | 중복 테이블/인덱스 생성 |
+| `6` | `TypeMismatch` | 암묵적 캐스팅 시도(예: 정수 컬럼에 문자열, `UINT64`에 음수) |
+| `7` | `ValueTooLong` | `CHAR(N)` 바이트 한계 초과 |
+| `8` | `ConstraintViolation` | `NOT NULL` 위반, 인덱스 키 `NULL` |
+| `9` | `UniqueViolation` | `PRIMARY KEY` / `UNIQUE` 중복 |
+| `10` | `WriteConflict` | MVCC Snapshot Isolation 쓰기 충돌 |
+| `11` | `SyntaxError` | SQL 문법 오류 및 허용되지 않은 가변 타입(`VARCHAR`/`TEXT` 등) 지정 |
+| `12` | `TransactionError` | 비활성 트랜잭션 커밋/롤백, 중첩 `BEGIN` |
+| `13` | `Closed` | 닫힌 `Database` 핸들 사용 |
+| `14` | `InternalError` | 버퍼 풀 전원 핀 고갈 등 내부 오류 |
+
+---
+
+## 8. 현재 설계의 의도적 경계 (Known Scope Boundaries)
+
+향후 엔진 확장 및 상용 Studio 연동 시 참고할 현재 v0.1.0의 범위입니다:
+
+1. **Page 0 메타 갱신**: `FileHeaderPage`의 `page_count`, `next_txn_id`, `catalog_page_id` 업데이트는 WAL 델타가 아닌 Page 0 직접 쓰기(`DiskManager::UpdateHeader`)로 처리됩니다.
+2. **죽은 튜플 슬롯 & 미사용 페이지 회수 (`Free List` / `VACUUM` / `Shrink`)**: `ROLLBACK`, `UPDATE`/`DELETE` 커밋(활성 스냅샷 경과 시), `DROP TABLE`/`DROP INDEX` 시 만료된 LOB/테이블/인덱스 페이지는 `FileHeaderPage::free_page_head` 단방향 프리 리스트로 반환됩니다. `VACUUM;` 또는 `Checkpoint()` 수행 시 `SafeVacuumHorizon()`을 기준으로 만료된 죽은 튜플 슬롯의 인덱스 엔트리를 먼저 제거(B+Tree 병합 및 빈 루트/리프 회수 포함)하고 점유 비트를 해제해 이후 `INSERT`가 빈 슬롯을 즉시 재사용하며, 모든 슬롯이 빈 `TupleData` 페이지는 체인에서 분리해 프리 리스트로 반환하고 말미의 연속된 `Free` 페이지를 `DiskManager::ShrinkTrailingFreePages`로 물리 절단합니다. (`TupleData` 페이지 간 슬롯 이동 컴팩션 대신 고정 스트라이드 비트맵 제자리 재사용 방식을 사용합니다.)
+3. **인덱스 엔트리 수명주기**: 일반 `DELETE`/`UPDATE`는 MVCC 스냅샷 가시성 보호를 위해 힙 튜플의 `xmax`만 갱신하고 인덱스 엔트리를 즉시 지우지 않으며, `VACUUM;` 또는 `Checkpoint()` 시 `SafeVacuumHorizon()`을 지난 죽은 버전들의 인덱스 엔트리를 일괄 제거하고 `BTreeIndex::Remove`가 형제 노드 병합/재분배 및 빈 리프·루트 회수를 수행합니다. (`DROP TABLE`/`DROP INDEX` 시에는 해당 B+Tree 페이지 전체가 프리 리스트로 회수됩니다.)
+4. **고정 스키마 무결성 우선**: `ALTER TABLE` 동적 스키마 변경은 설계 철학상 의도적으로 제외되어 있습니다. (`CLOB`/`BLOB` 대용량은 20B 고정 `LobRef` 간접 포인터로 8KB `LobData` 체인에 저장하여 `TupleData`의 고정 스트라이드를 유지합니다.)

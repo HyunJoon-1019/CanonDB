@@ -1,0 +1,24 @@
+name: Docs
+
+# 공개 저장소는 구현부를 뺀 상태로 배포되므로 빌드로 확인할 수 없는 것이
+# 있다. 문서가 가리키는 파일이 실제로 있는지, 코드 블록 경계가 성한지를
+# 검사한다. 둘 다 GitHub 에서 오류 없이 조용히 잘못 보이는 종류다.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  markdown:
+    name: Docs links and code fences
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Relative links in Markdown resolve
+        run: python3 .github/scripts/check_links.py
+
+      - name: Code fences are balanced and stand alone
+        run: python3 .github/scripts/check_fences.py
