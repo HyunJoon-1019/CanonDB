@@ -799,6 +799,46 @@ TEST(CanonSqlParserBomAndQuotesTest, StripsLeadingUtf8BomAndParsesQuotedIdentifi
     EXPECT_EQ(std::get<std::string>(res.Value().rows[0][1]), "bom-ok");
 }
 
+TEST(CanonOuterJoinRejectionTest, RejectsUnsupportedJoinTypesInsteadOfSilentlyTreatingThemAsInner) {
+    TempDb tmp("outer_join_reject");
+    auto db = Database::Open(tmp.Path()).Value();
+
+    ASSERT_TRUE(db->Execute("CREATE TABLE oj_a (id INT32 PRIMARY KEY, nm CHAR(8) NOT NULL);").IsOk());
+    ASSERT_TRUE(db->Execute("CREATE TABLE oj_b (id INT32 PRIMARY KEY, aid INT32 NOT NULL);").IsOk());
+    // oj_a.id = 3 은 oj_b 에 짝이 없습니다. LEFT JOIN 이 INNER 로 처리되면
+    // 이 행이 조용히 사라지고 호출부는 알 수 없습니다.
+    ASSERT_TRUE(db->Execute("INSERT INTO oj_a VALUES (1,'x'),(2,'y'),(3,'z');").IsOk());
+    ASSERT_TRUE(db->Execute("INSERT INTO oj_b VALUES (10,1),(11,1),(12,2);").IsOk());
+
+    for (const char* sql : {
+             "SELECT oj_a.nm FROM oj_a LEFT JOIN oj_b ON oj_a.id = oj_b.aid;",
+             "SELECT oj_a.nm FROM oj_a LEFT OUTER JOIN oj_b ON oj_a.id = oj_b.aid;",
+             "SELECT oj_a.nm FROM oj_a RIGHT JOIN oj_b ON oj_a.id = oj_b.aid;",
+             "SELECT oj_a.nm FROM oj_a FULL OUTER JOIN oj_b ON oj_a.id = oj_b.aid;",
+             "SELECT oj_a.nm FROM oj_a CROSS JOIN oj_b ON oj_a.id = oj_b.aid;",
+             "SELECT oj_a.nm FROM oj_a NATURAL JOIN oj_b ON oj_a.id = oj_b.aid;",
+             // 조인된 테이블의 별칭 자리에서도 삼켜지지 않아야 합니다.
+             "SELECT oj_a.nm FROM oj_a INNER JOIN oj_b LEFT ON oj_a.id = oj_b.aid;",
+         }) {
+        auto res = db->Execute(sql);
+        ASSERT_TRUE(res.IsError()) << "조용히 통과했습니다: " << sql;
+        EXPECT_EQ(res.Code(), ErrorCode::SyntaxError) << sql;
+        EXPECT_NE(res.Error().find("only INNER JOIN is supported"), std::string::npos)
+            << "메시지가 미지원 사유를 설명하지 않습니다: " << res.Error();
+    }
+
+    // 지원하는 INNER JOIN 은 그대로 동작해야 합니다 (짝이 맞는 3행).
+    auto ok = db->Execute("SELECT oj_a.nm, oj_b.aid FROM oj_a INNER JOIN oj_b ON oj_a.id = oj_b.aid;");
+    ASSERT_TRUE(ok.IsOk()) << ok.Error();
+    EXPECT_EQ(ok.Value().rows.size(), 3u);
+
+    // LEFT 를 진짜 별칭으로 쓰려는 의도는 없더라도, 평범한 별칭은 계속 동작해야 합니다.
+    auto alias_ok = db->Execute("SELECT t.nm FROM oj_a t WHERE t.id = 3;");
+    ASSERT_TRUE(alias_ok.IsOk()) << alias_ok.Error();
+    ASSERT_EQ(alias_ok.Value().rows.size(), 1u);
+    EXPECT_EQ(std::get<std::string>(alias_ok.Value().rows[0][0]), "z");
+}
+
 TEST(CanonConcurrencyStressTest, MultiThreadTransactionsAndWriteConflictConsistency) {
     TempDb tmp("thread_stress");
     auto db = Database::Open(tmp.Path()).Value();

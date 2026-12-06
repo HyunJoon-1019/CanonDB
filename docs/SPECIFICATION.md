@@ -336,7 +336,8 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 - **DML**: `INSERT INTO <tbl> [(cols...)] VALUES (...), ...`, `UPDATE <tbl> SET col = lit, ... [WHERE ...]`, `DELETE FROM <tbl> [WHERE ...]`
 - **질의**: `SELECT [* | cols | AGG(...)] FROM <tbl> [alias] [INNER JOIN <tbl2> [alias2] ON <cond>] [WHERE <pred>] [GROUP BY <cols>] [ORDER BY <col> [ASC|DESC]] [LIMIT <n>]`, `EXPLAIN <SELECT ...>`
   - 지원 집계 함수: `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`
-  - 지원 연산자: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`
+  - 지원 연산자: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `BETWEEN ... AND ...`, `AND`, `OR`, `NOT`, `IS [NOT] NULL`
+  - **조인은 `INNER JOIN` 만 지원합니다.** `LEFT` · `RIGHT` · `FULL` · `OUTER` · `CROSS` · `NATURAL` 은 파서가 `SyntaxError`(`Unsupported JOIN type '...': only INNER JOIN is supported`)로 **거부**합니다. 과거에는 `FROM a LEFT JOIN b` 의 `LEFT` 가 테이블 별칭으로 삼켜져 조용히 `INNER JOIN` 으로 처리되었고, 짝 없는 왼쪽 행이 결과에서 사라져도 호출부가 알 수 없었습니다.
 - **트랜잭션 제어**: `BEGIN`, `COMMIT`, `ROLLBACK`
 
 ### 7.2 표준 상태/에러 코드 (`ErrorCode` / `canon_status_t`)
