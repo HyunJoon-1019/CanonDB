@@ -2836,6 +2836,21 @@ LeafShape ReadLeafShape(canondb::Database& db, const char* index_name) {
     return sh;
 }
 
+// 인덱스에 실제로 들어 있는 키를 리프 순서대로 모읍니다.
+std::vector<long long> ReadLeafKeys(canondb::Database& db, const char* index_name) {
+    std::vector<long long> out;
+    auto bt_res = canondb::DatabaseInspector::InspectBTree(db, index_name);
+    if (bt_res.IsError()) return out;
+    for (const auto& nd : bt_res.Value().nodes) {
+        if (!nd.is_leaf) continue;
+        for (const auto& e : nd.entries) {
+            out.push_back(ParseInt64Key(e.key_display));
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 } // namespace
 
 TEST(CanonBTreeSplitTest, RightEdgeAppendFillsLeavesInsteadOfHalvingThem) {
@@ -3155,7 +3170,8 @@ TEST(CanonWalMetaCompactionTest, OmitsLsnAndTxnIdWhenThePreviousFrameAlreadyCarr
     ASSERT_TRUE(wr.IsOk()) << wr.Error();
     const auto& rep = wr.Value();
     ASSERT_TRUE(rep.header_valid) << "WAL 헤더가 유효하지 않습니다";
-    EXPECT_EQ(rep.version, 2u) << "쓰는 쪽은 버전 2 만 적어야 합니다";
+    EXPECT_EQ(rep.version, canondb::detail::WalManager::kVersion)
+        << "쓰는 쪽은 지금 버전만 적어야 합니다";
     ASSERT_GT(rep.frames.size(), 100u) << "프레임이 " << rep.frames.size() << "개뿐입니다";
 
     // 파일의 첫 프레임은 이어받을 앞 프레임이 없으므로 둘 다 명시해야 합니다.
@@ -3276,7 +3292,8 @@ TEST(CanonWalMetaCompactionTest, ReplaysAWalWrittenInTheOlderVersionOneLayout) {
     // 복구를 해야 합니다), WAL 만 버전 1 배치로 바꿔 씁니다.
     const std::vector<uint8_t> v2 = WalTestReadWholeFile(tmp.WalPath());
     ASSERT_GT(v2.size(), 16u) << "WAL 파일을 읽지 못했습니다";
-    ASSERT_EQ(WalTestGetU32(v2.data() + 4), 2u) << "엔진이 버전 2 를 적지 않았습니다";
+    ASSERT_EQ(WalTestGetU32(v2.data() + 4), canondb::detail::WalManager::kVersion)
+        << "엔진이 지금 버전을 적지 않았습니다";
 
     std::vector<uint8_t> v1;
     v1.insert(v1.end(), v2.begin(), v2.begin() + 4);  // "CNWL"
@@ -3427,4 +3444,240 @@ TEST(CanonWalMetaCompactionTest, StartsAFreshFrameChainAfterTheWalIsReset) {
     ASSERT_TRUE(seq.IsOk()) << seq.Error();
     EXPECT_EQ(std::get<int64_t>(seq.Value().rows[0][0]), 400);
     db2->Close();
+}
+
+namespace {
+
+// 흩어진 키. 반으로 가르는 분할을 일으키려면 오른쪽 끝에 붙지 않아야
+// 합니다(그건 7번 항목이 처리하는 다른 경로입니다).
+//
+// `(i * 소수) % 소수` 같은 식은 **국소적으로는 단조 증가** 합니다 — 한참
+// 동안 값이 일정하게 커지다 한 번 되돌아올 뿐이어서, 삽입이 거의 늘 노드의
+// 오른쪽 끝에 붙습니다. 그러면 분할 때 새 키가 항상 오른쪽 절반으로 가고,
+// 왼쪽 노드의 엔트리가 밀리는 경로를 아무도 지나지 않습니다. 그래서 i 의
+// 비트를 뒤집습니다: 이어지는 i 끼리 키 공간에서 가장 멀리 떨어집니다.
+// 2배로 두어 **짝수만** 쓰므로, 홀수 키는 반드시 기존 키 사이에 끼어듭니다.
+int64_t ScatteredKey(int64_t i) {
+    uint32_t v = static_cast<uint32_t>(i) & 0xFFFFu;
+    uint32_t r = 0;
+    for (int b = 0; b < 16; ++b) {
+        r = static_cast<uint32_t>((r << 1) | (v & 1u));
+        v >>= 1;
+    }
+    return static_cast<int64_t>(r) * 2LL;
+}
+
+} // namespace
+
+TEST(CanonBTreeSplitWalTest, RollsBackSplitsExactly) {
+    // 노드가 갈라질 때 왼쪽 노드는 오른쪽으로 옮겨간 절반을 비웁니다. 그
+    // 구간의 **변경 전 이미지가 로그에 있어야** 되돌릴 수 있습니다. 되돌리면
+    // key_count 가 다시 늘어나 그 슬롯들이 되살아나는데, 분할 뒤에 들어온
+    // 삽입이 memmove 로 그 자리를 덮어썼을 수 있기 때문입니다.
+    //
+    // 그래서 분할 델타를 좁히면서 그 구간을 로그에서 빼면, 롤백한 트리에
+    // 쓰레기 엔트리가 하나 남습니다. 이 테스트가 그걸 봅니다 — 분할을
+    // 일으킨 다음, **같은 노드에 몇 건 더 넣고** 되돌립니다.
+    TempDb tmp("btree_split_rollback");
+    DbConfig cfg;
+    cfg.sync_wal_on_commit = false;
+    auto open = Database::Open(tmp.Path(), cfg);
+    ASSERT_TRUE(open.IsOk()) << open.Error();
+    auto db = std::move(open).Value();
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 PRIMARY KEY, v INT32 NOT NULL);").IsOk());
+
+    // 리프 하나가 꽉 찰 때까지 넣고 커밋합니다. INT64 키는 엔트리 14 B 라
+    // 노드당 583개입니다(명세 2.4의 공식).
+    int64_t next = 0;
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (; next < 583; ++next) {
+        auto ins = db->Execute("INSERT INTO t VALUES (?, ?);",
+                               {Value{ScatteredKey(next)}, Value{int32_t{1}}});
+        ASSERT_TRUE(ins.IsOk()) << next << ": " << ins.Error();
+    }
+    ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+    const auto before = ReadLeafShape(*db, "__pk_t_id");
+    ASSERT_EQ(before.leaves, 1u) << "리프가 아직 하나여야 합니다";
+    ASSERT_EQ(before.max_keys, 583u) << "노드당 엔트리 수가 예상과 다릅니다";
+    ASSERT_EQ(before.entries, 583u);
+    ASSERT_TRUE(before.ordered);
+
+    // 여기서부터 되돌립니다. 먼저 분할을 일으키고, 그 다음 같은 노드에
+    // 몇 건 더 넣어 비워 둔 자리를 덮어씁니다.
+    //
+    // 뒤에 넣는 40건은 **기존 키 사이사이** 로 가야 합니다. (i * 7919) 같은
+    // 식은 국소적으로 단조 증가해서, 이어지는 i 를 그냥 쓰면 40건이 전부
+    // 오른쪽 노드로 가 버리고 왼쪽 노드의 비워 둔 자리를 아무도 건드리지
+    // 않습니다 — 그러면 이 테스트가 잡으려는 것을 못 잡습니다. 그래서
+    // 기존 키(짝수) 옆의 홀수 값을 키 범위 전체에 걸쳐 고릅니다.
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int k = 0; k < 40; ++k) {
+        const int64_t key = ScatteredKey(static_cast<int64_t>(k) * 14) + 1;
+        auto ins = db->Execute("INSERT INTO t VALUES (?, ?);",
+                               {Value{key}, Value{int32_t{2}}});
+        ASSERT_TRUE(ins.IsOk()) << key << ": " << ins.Error();
+    }
+    const auto mid = ReadLeafShape(*db, "__pk_t_id");
+    ASSERT_GT(mid.leaves, 1u) << "분할이 일어나지 않았습니다 — 테스트가 의미 없습니다";
+    ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+
+    const auto after = ReadLeafShape(*db, "__pk_t_id");
+    EXPECT_EQ(after.entries, before.entries)
+        << "되돌린 트리의 엔트리 수가 " << after.entries << "개입니다 — "
+        << "분할로 비워 둔 구간이 복원되지 않았습니다";
+    EXPECT_TRUE(after.ordered)
+        << "되돌린 리프의 (키, RID) 순서가 깨졌습니다 — 비워 둔 자리에 "
+        << "쓰레기 엔트리가 되살아났습니다";
+    EXPECT_TRUE(after.chain_ok) << "되돌린 뒤 next_leaf 체인이 끊어졌습니다";
+
+    // 개수와 느슨한 정렬만으로는 모자랍니다. 비워 둔 자리에 되살아나는
+    // 쓰레기는 보통 **직전 엔트리의 복사본** 이어서, 개수는 그대로이고
+    // is_sorted 도 통과합니다 — 대신 원래 키 하나가 사라집니다. 그래서
+    // 키 목록을 그대로 맞춰 봅니다.
+    std::vector<long long> expected;
+    for (int64_t i = 0; i < 583; ++i) expected.push_back(ScatteredKey(i));
+    std::sort(expected.begin(), expected.end());
+    const std::vector<long long> actual = ReadLeafKeys(*db, "__pk_t_id");
+    EXPECT_EQ(actual, expected)
+        << "되돌린 인덱스의 키 목록이 트랜잭션 전과 다릅니다 — 비워 둔 "
+        << "자리에 복사본이 되살아나고 원래 키가 사라졌습니다";
+
+    // 읽기 경로로도 봅니다. 인덱스에 쓰레기가 남으면 개수가 어긋납니다.
+    auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+    EXPECT_EQ(std::get<int64_t>(cnt.Value().rows[0][0]), 583);
+    for (int64_t i = 0; i < 583; ++i) {
+        auto one = db->Execute("SELECT v FROM t WHERE id = ?;", {Value{ScatteredKey(i)}});
+        ASSERT_TRUE(one.IsOk()) << i << ": " << one.Error();
+        ASSERT_EQ(one.Value().rows.size(), 1u) << "id=" << ScatteredKey(i) << " 를 잃었습니다";
+    }
+    db->Close();
+}
+
+TEST(CanonBTreeSplitWalTest, SplitWritesNoNodeTwiceInOneFrame) {
+    // 분할 한 번이 로그에 쌓는 양을 봅니다.
+    //
+    // 예전에는 왼쪽 노드를 0 에서 다시 만들어 PageDelta 하나로 적었습니다.
+    // 오른쪽으로 옮겨간 절반이 0 으로 덮이면서 구간이 페이지 전체로 벌어지고,
+    // PageDelta 는 전·후를 둘 다 실으므로 프레임 하나가 16,379 B — 분할 한
+    // 번에 노드 하나를 두 번 적는 셈이었습니다. 21,000행·흩어진 키 인덱스
+    // 하나에서 이것만 전체 WAL 의 24.2% 였습니다.
+    //
+    // 지금은 셋으로 나눠 적습니다: 비우는 구간은 PageZeroFill(전 이미지만,
+    // 후는 전부 0 이라는 뜻 — 명세 3.2), 머리말과 밀려난 엔트리 구간은 각각
+    // 창을 좁힌 PageDelta. 그래서 **인덱스 페이지를 건드리는 어떤 프레임도
+    // 노드 하나의 절반보다 많이 싣지 않습니다.**
+    TempDb tmp("btree_split_wal");
+    DbConfig cfg;
+    cfg.sync_wal_on_commit = false;
+    cfg.auto_checkpoint_wal_bytes = 0;  // 재는 동안 WAL 이 잘려 나가지 않게
+    auto open = Database::Open(tmp.Path(), cfg);
+    ASSERT_TRUE(open.IsOk()) << open.Error();
+    auto db = std::move(open).Value();
+    // 중복이 많은 보조 인덱스를 봅니다. 값이 97가지뿐이라 같은 키가 수십 개씩
+    // 모이고, 새 엔트리는 (키, RID) 순서상 **그 묶음 안** 으로 들어갑니다 —
+    // 즉 노드 중간입니다. 적재에서 분할 델타가 가장 굵게 쌓이는 모양입니다.
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL);").IsOk());
+    ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_grp ON t (grp);").IsOk());
+
+    // 21,000행입니다. 더 적게 넣으면 분할이 몇 번 안 일어나고, 그 몇 번이
+    // 모두 "새 키가 오른쪽 절반으로 가는" 쪽으로 쏠려서 왼쪽 노드의 엔트리가
+    // 밀리는 경로를 지나지 않습니다 — 그러면 아래 "머리말과 엔트리를 묶지
+    // 않는다" 검사가 아무것도 보지 못합니다. 벤치마크와 같은 크기이기도
+    // 해서 숫자를 그대로 비교할 수 있습니다.
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int64_t i = 0; i < 21000; ++i) {
+        auto ins = db->Execute("INSERT INTO t VALUES (?, ?);",
+                               {Value{i}, Value{(i * 7919LL) % 97LL}});
+        ASSERT_TRUE(ins.IsOk()) << i << ": " << ins.Error();
+    }
+    ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+    const auto sh = ReadLeafShape(*db, "idx_t_grp");
+    ASSERT_GT(sh.leaves, 3u) << "리프 분할이 몇 번은 일어나야 합니다";
+    ASSERT_TRUE(sh.ordered);
+
+    // 인덱스 노드 페이지 번호를 모읍니다.
+    auto bt_res = DatabaseInspector::InspectBTree(*db, "idx_t_grp");
+    ASSERT_TRUE(bt_res.IsOk()) << bt_res.Error();
+    std::unordered_map<uint32_t, bool> index_pages;
+    for (const auto& nd : bt_res.Value().nodes) {
+        index_pages[nd.page_id] = nd.is_leaf;
+    }
+
+    auto wr = DatabaseInspector::InspectWal(*db);
+    ASSERT_TRUE(wr.IsOk()) << wr.Error();
+    const auto& rep = wr.Value();
+    ASSERT_TRUE(rep.header_valid);
+
+    size_t zero_fill_frames = 0;
+    size_t widest = 0;
+    size_t index_bytes = 0;
+    size_t structural_bytes = 0;
+    std::string widest_what;
+    for (const auto& f : rep.frames) {
+        if (f.type_name == "PageZeroFill") {
+            ++zero_fill_frames;
+            EXPECT_EQ(f.payload_len, static_cast<uint32_t>(f.meta_len) + f.data_len)
+                << "PageZeroFill 이 구간을 두 번 실었습니다 — 후 이미지는 "
+                << "싣지 않는 것이 이 종류의 뜻입니다";
+            EXPECT_EQ(f.new_hex_preview, "<zero-fill>");
+            EXPECT_GT(static_cast<uint32_t>(f.data_len), 0u) << "아무 일도 하지 않는 PageZeroFill 입니다";
+        }
+        auto ip = index_pages.find(f.page_id);
+        if (ip == index_pages.end()) continue;
+        index_bytes += f.frame_bytes;
+        // 리프에 적히는 PageDelta 는 분할에서만 나옵니다 — 꽉 차지 않은 리프에
+        // 넣는 삽입은 논리 레코드(BTreeLeafInsert)로 갑니다. 그 분할 델타는
+        // **머리말과 엔트리 구간을 한 프레임으로 묶지 않아야** 합니다.
+        // 묶으면 머리말이 늘 바뀌는 탓에 구간이 0 부터 시작해, 사이에 끼는
+        // 안 바뀐 엔트리까지 전·후 두 번 실립니다.
+        if (ip->second && f.type_name == "PageDelta") {
+            const bool header_only = (f.offset + f.data_len <= 24u);
+            const bool entries_only = (f.offset >= 24u);
+            EXPECT_TRUE(header_only || entries_only)
+                << "리프 " << f.page_id << " 의 분할 PageDelta 가 ["
+                << f.offset << ", " << (f.offset + f.data_len)
+                << ") 를 한 번에 적습니다 — 머리말(0..24)과 엔트리 구간을 "
+                << "묶었습니다";
+        }
+        // 분할이 쌓는 양만 따로 셉니다 — 엔트리 하나를 넣는 논리 레코드
+        // (BTreeLeafInsert)는 분할과 상관없이 행마다 하나씩 붙습니다.
+        if (f.type_name == "PageDelta" || f.type_name == "PageZeroFill" ||
+            f.type_name == "PageInit") {
+            structural_bytes += f.frame_bytes;
+        }
+        if (f.data_len > widest) {
+            widest = f.data_len;
+            widest_what = f.type_name;
+        }
+    }
+    std::cout << "[split-wal] 리프 " << sh.leaves << "개, 인덱스 페이지 프레임 "
+              << index_bytes << " B, 그중 분할 " << structural_bytes
+              << " B, 리프 분할 한 번당 " << (structural_bytes / (sh.leaves - 1))
+              << " B, 가장 넓은 구간 " << widest << " B (" << widest_what << ")\n";
+    EXPECT_GT(zero_fill_frames, 0u)
+        << "분할이 비운 구간을 PageZeroFill 로 적지 않았습니다";
+    // 리프 분할 한 번이 쌓는 양. 예전에는 오른쪽 노드 PageInit 4,083 B 와
+    // 왼쪽 노드 PageDelta 16,381 B 를 합쳐 20,464 B 였습니다. 지금은 비우는
+    // 구간을 한 번만 싣고 PageDelta 창을 좁혀 8,400 B 쯤입니다.
+    ASSERT_GT(sh.leaves, 1u);
+    EXPECT_LE(structural_bytes / (sh.leaves - 1), 12000u)
+        << "리프 분할 한 번이 " << (structural_bytes / (sh.leaves - 1))
+        << " B 를 쌓습니다";
+    // 프레임 하나가 가리키는 구간은 노드 하나의 **절반** 을 넘지 않습니다.
+    // 분할은 엔트리를 반으로 가르고 홀수면 한쪽이 하나 더 받으므로, 한쪽이
+    // 가질 수 있는 최대가 머리말 24 B + ceil((max_keys + 1) / 2) 개입니다.
+    // 예전 분할 델타는 구간이 페이지 전체(8,182 B)로 벌어졌고, PageDelta 는
+    // 전·후를 둘 다 실으므로 프레임 하나가 16,364 B 였습니다.
+    const size_t esz = (kPageSize - 24u) / sh.max_keys;
+    const size_t half_node = 24u + ((sh.max_keys + 2u) / 2u) * esz;
+    EXPECT_LE(widest, half_node)
+        << widest_what << " 가 " << widest << " B 구간을 가리킵니다 — "
+        << "노드 하나의 절반(" << half_node << " B)을 넘습니다. 분할이 "
+        << "노드를 통째로 적고 있습니다";
+    db->Close();
 }

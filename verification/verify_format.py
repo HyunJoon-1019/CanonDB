@@ -58,6 +58,7 @@ WAL_TYPES = {
     8: "BTreeLeafInsert",
     9: "BTreeLeafDelete",
     10: "SlotInsert",
+    11: "PageZeroFill",
 }
 
 # Spec 2.5: 인덱스 키는 리틀엔디언 원본 그대로이므로 memcmp 순서가 논리
@@ -758,6 +759,12 @@ def parse_btree_indexes(
                         f"Index {idx.name} page {pg}: key_size={key_size} != index.key_bytes={idx.key_bytes}"
                     )
 
+                # 명세 2.4 "key_count 를 넘는 영역은 내용이 정해지지 않습니다":
+                # 노드는 idx < key_count 까지만 읽습니다. 그 뒤 max_keys 까지는
+                # 0x00 일 수도 있고 분할 때 오른쪽으로 옮겨간 예전 엔트리가 그대로
+                # 남아 있을 수도 있습니다. TupleData 의 빈 슬롯 불변식(2.3)과
+                # 달라서, 여기에 0 채움 검사를 더하면 맞는 파일을 틀렸다고
+                # 합니다 — 뒤가 유효한 엔트리처럼 보여도 트리의 일부가 아닙니다.
                 entries: List[Dict[str, Any]] = []
                 prev_composite: Optional[Tuple[Any, int, int]] = None
                 if is_leaf == 1:
@@ -976,8 +983,8 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
     if magic != b"CNWL":
         raise ValueError(f"Invalid WAL magic: {magic!r}")
     version = u32_le(data, 4)
-    if version not in (1, 2):
-        raise ValueError(f"Unexpected WAL version {version}, expected 1 or 2")
+    if version not in (1, 2, 3):
+        raise ValueError(f"Unexpected WAL version {version}, expected 1, 2 or 3")
     reserved = u64_le(data, 8)
     if reserved != 0:
         raise ValueError(f"Unexpected WAL reserved field {reserved}")
@@ -1084,6 +1091,21 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
         if rtype == 4:  # PageDelta
             if payload_len != meta_len + 2 * data_len or offset + data_len > PAGE_SIZE:
                 raise ValueError(f"Invalid PageDelta lengths at offset {pos}")
+        elif rtype == 11:  # PageZeroFill
+            # 명세 3.2: 전 이미지만 실으므로 구간이 한 번만 들어갑니다.
+            # 후 이미지는 구간 전신이 0x00 이라는 뜻이니, 이미 전부 0 이던
+            # 구간을 이 레코드로 적는 것은 아무 일도 하지 않는 헛레코드입니다.
+            if payload_len != meta_len + data_len or offset + data_len > PAGE_SIZE:
+                raise ValueError(f"Invalid PageZeroFill lengths at offset {pos}")
+            if data_len == 0:
+                raise ValueError(f"PageZeroFill at offset {pos} has data_len=0")
+            if page_id == INVALID_PAGE_ID:
+                raise ValueError(f"PageZeroFill at offset {pos} has no page_id")
+            if not any(payload[meta_len : meta_len + data_len]):
+                raise ValueError(
+                    f"PageZeroFill at offset {pos} clears {data_len}B that were already "
+                    f"all 0x00: the record changes nothing and must not be written"
+                )
         elif rtype == 6:  # PageInit
             # 명세 3.2: 페이로드는 페이지의 앞 data_len 바이트이고 그 뒤는
             # 전부 0x00 이다. offset 은 쓰지 않는다. 기록하는 쪽은 뒤쪽 0x00 을

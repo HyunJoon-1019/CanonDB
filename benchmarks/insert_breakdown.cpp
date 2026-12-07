@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -64,6 +65,9 @@ struct Measurement {
     // 탐색과 페이지 고정이라는 짐작을, 흔들리지 않는 숫자로 바꿉니다.
     uint64_t buffer_pins = 0;
     std::vector<IndexGeometry> indexes;
+    /// B+Tree 노드 페이지의 역할. PageDelta 가 리프에 적히는지 내부 노드에
+    /// 적히는지는 삭감 방법이 전혀 달라서 따로 세어 둡니다.
+    std::unordered_map<uint32_t, bool> btree_is_leaf;
     // 카탈로그 페이지를 향한 PageDelta 는 인덱스 노드 분할의 넓은 델타와
     // 성격이 전혀 달라서, 길이가 아니라 페이지 아이디로 갈라 봅니다.
     uint32_t catalog_page_id = kInvalidPageId;
@@ -194,6 +198,7 @@ bool RunVariant(const fs::path& path,
             g.total_entries = t.total_entries;
             uint64_t leaf_entries = 0;
             for (const auto& nd : t.nodes) {
+                out.btree_is_leaf[nd.page_id] = nd.is_leaf;
                 if (!nd.is_leaf) continue;
                 ++g.leaf_nodes;
                 leaf_entries += nd.key_count;
@@ -242,6 +247,7 @@ const char* WalTypeName(detail::WalRecordType t) {
         case detail::WalRecordType::BTreeLeafInsert: return "BTreeLeafInsert";
         case detail::WalRecordType::BTreeLeafDelete: return "BTreeLeafDelete";
         case detail::WalRecordType::SlotInsert: return "SlotInsert";
+        case detail::WalRecordType::PageZeroFill: return "PageZeroFill: 분할로 빈 구간";
     }
     return "?";
 }
@@ -260,18 +266,26 @@ uint64_t FrameBytesOf(const detail::WalRecord& r) {
 /// 봅니다. TuplePageHeader 는 40바이트이므로 [0,40) 안에 들어오는 델타가
 /// 헤더 쓰임새이고, 인덱스 노드 분할처럼 넓은 델타는 여기 걸리지 않습니다.
 const char* PageDeltaBucket(size_t data_len, uint16_t row_stride, uint32_t page_id,
-                            uint32_t catalog_pid, uint16_t offset) {
+                            uint32_t catalog_pid, uint16_t offset,
+                            const std::unordered_map<uint32_t, bool>& btree_is_leaf) {
     if (page_id == catalog_pid) return "PageDelta: 카탈로그";
     if (static_cast<size_t>(offset) + data_len <= 40) return "PageDelta: 페이지 헤더";
     if (data_len == row_stride) return "PageDelta: 슬롯 본문";
     if (data_len == 1) return "PageDelta: 점유 비트 1B";
     if (data_len == 24) return "PageDelta: MVCC 헤더 24B";
     if (data_len == kPageSize) return "PageDelta: 전체 페이지 8KB";
+    // 남은 것은 B+Tree 노드 수정입니다. 리프 분할과 내부 노드 분할·갱신은
+    // 고치는 방법이 다르니 갈라 둡니다.
+    auto it = btree_is_leaf.find(page_id);
+    if (it != btree_is_leaf.end()) {
+        return it->second ? "PageDelta: B+Tree 리프" : "PageDelta: B+Tree 내부 노드";
+    }
     return "PageDelta: 그 외";
 }
 
 void PrintWalMix(const fs::path& wal_path, uint16_t row_stride, int rows,
-                 uint32_t catalog_pid) {
+                 uint32_t catalog_pid,
+                 const std::unordered_map<uint32_t, bool>& btree_is_leaf) {
     auto rr = detail::WalManager::ReadAndRecover(wal_path);
     if (rr.IsError()) {
         std::cout << "    (WAL 재파싱 실패: " << rr.Error() << ")\n";
@@ -303,7 +317,7 @@ void PrintWalMix(const fs::path& wal_path, uint16_t row_stride, int rows,
                 fullpage_pids.push_back(r.page_id);
             }
             bump(PageDeltaBucket(r.new_bytes.size(), row_stride, r.page_id, catalog_pid,
-                                 r.offset),
+                                 r.offset, btree_is_leaf),
                  bytes);
         } else {
             bump(WalTypeName(r.type), bytes);
@@ -520,7 +534,7 @@ int main() {
             Measurement mm;
             mm.name = mc.title;
             if (RunVariant(path, *mc.ddl, kBatch, true, mm, /*keep_files=*/true)) {
-                PrintWalMix(wal, kRowStride, kRows, mm.catalog_page_id);
+                PrintWalMix(wal, kRowStride, kRows, mm.catalog_page_id, mm.btree_is_leaf);
             }
             Remove(path);
         }
