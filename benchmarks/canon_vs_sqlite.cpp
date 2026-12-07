@@ -11,12 +11,14 @@
 //     내구성인 SQLite 기본값(journal=DELETE, synchronous=FULL)입니다.
 //     참고용으로 WAL+NORMAL 도 함께 잽니다.
 //   - 같은 수의 행, 같은 인덱스 구성, 같은 트랜잭션 경계를 씁니다.
+//   - 문장을 **양쪽 다 한 번만 준비** 해서 재사용합니다 (CanonDB
+//     `Database::Prepare`, SQLite `sqlite3_prepare_v2`). 전에는 CanonDB 에
+//     준비된 문장 핸들이 없어 `Execute` 마다 SQL 을 다시 파싱했고, 그래서
+//     적재 비교에 파서 비용이 섞여 있었습니다. 파싱 비용 자체를 따로 보고
+//     싶을 때를 위해 **양쪽 다** "매번 다시 준비" 하는 적재를 한 줄 더
+//     잽니다 — 전처럼 한쪽만 재면 그 차이가 저장 비용으로 읽힙니다.
 //
 // 공정하게 맞출 수 없어 그대로 두고 밝히는 것:
-//   - CanonDB 의 C++ API 에는 준비된 문장 핸들이 없어 Execute 마다 SQL 을 다시
-//     파싱합니다. SQLite 는 sqlite3_prepare 한 번으로 재사용합니다. 그래서
-//     INSERT 는 "SQLite 도 매번 prepare" 하는 열을 하나 더 두어 파싱 비용과
-//     저장 비용을 분리해 볼 수 있게 했습니다.
 //   - CanonDB 는 고정 폭, SQLite 는 가변 길이로 저장하므로 파일 크기는
 //     같은 잣대로 비교할 수 없습니다. 참고 수치로만 봐 주세요.
 
@@ -65,7 +67,7 @@ constexpr int kJoinRuns = 20;
 
 struct Numbers {
     double insert_ms = 0;          // 전체 적재 (users + orders, 단일 트랜잭션)
-    double insert_noprep_ms = 0;   // SQLite 만: 매번 prepare
+    double insert_noprep_ms = 0;   // 같은 적재를 매번 다시 준비하며
     double point_p50 = 0, point_p95 = 0;
     double range_p50 = 0, range_p95 = 0;
     double join_p50 = 0, join_p95 = 0;
@@ -145,15 +147,22 @@ bool RunCanon(const fs::path& path, Numbers& out) {
         auto begun = db->BeginTransaction();
         if (begun.IsError()) { std::cerr << "CanonDB BEGIN: " << begun.Error() << "\n"; return false; }
         auto txn = std::move(begun).Value();
+        // SQLite 쪽과 같게, 문장을 한 번만 준비해서 재사용합니다.
+        auto pu = db->Prepare("INSERT INTO users VALUES (?, ?, ?)");
+        if (pu.IsError()) { std::cerr << "CanonDB Prepare: " << pu.Error() << "\n"; return false; }
+        auto po = db->Prepare("INSERT INTO orders VALUES (?, ?, ?)");
+        if (po.IsError()) { std::cerr << "CanonDB Prepare: " << po.Error() << "\n"; return false; }
+        auto st_u = std::move(pu).Value();
+        auto st_o = std::move(po).Value();
         for (int i = 1; i <= kUsers; ++i) {
             const std::vector<Value> p{int64_t{i}, Tag(i), static_cast<double>(i) * 1.5};
-                auto r = db->Execute(txn, "INSERT INTO users VALUES (?, ?, ?)", p);
+            auto r = st_u.Execute(txn, p);
             if (r.IsError()) { std::cerr << "CanonDB users INSERT: " << r.Error() << "\n"; return false; }
         }
         for (int i = 1; i <= kOrders; ++i) {
             const std::vector<Value> p{int64_t{i}, int64_t{(i % kUsers) + 1},
                                        static_cast<double>(i % 997) + 0.25};
-            auto r = db->Execute(txn, "INSERT INTO orders VALUES (?, ?, ?)", p);
+            auto r = st_o.Execute(txn, p);
             if (r.IsError()) { std::cerr << "CanonDB orders INSERT: " << r.Error() << "\n"; return false; }
         }
         auto c = txn.Commit();
@@ -218,6 +227,50 @@ bool RunCanon(const fs::path& path, Numbers& out) {
     if (vac.IsError()) { std::cerr << "CanonDB VACUUM: " << vac.Error() << "\n"; return false; }
     out.size_after_vacuum = SizeOf(path);
     out.log_after_vacuum = SizeOfSidecars(path);
+    db->Close();
+    return true;
+}
+
+// 위 적재와 같은 일을 **문장을 매번 다시 준비하며** 합니다. SQLite 쪽의
+// RunSqliteNoPrepare 와 짝입니다 — 둘을 같이 봐야 파서 비용과 저장 비용이
+// 갈립니다.
+bool RunCanonNoPrepare(const fs::path& path, double& ms) {
+    Remove(path);
+    auto opened = Database::Open(path.string());
+    if (opened.IsError()) {
+        std::cerr << "CanonDB open 실패: " << opened.Error() << "\n";
+        return false;
+    }
+    auto db = std::move(opened).Value();
+    const char* ddl[] = {
+        "CREATE TABLE users (id INT64 PRIMARY KEY, nm CHAR(32) NOT NULL, score FLOAT64 NOT NULL)",
+        "CREATE TABLE orders (oid INT64 PRIMARY KEY, uid INT64 NOT NULL, amount FLOAT64 NOT NULL)",
+        "CREATE INDEX idx_orders_uid ON orders (uid)",
+    };
+    for (const char* s : ddl) {
+        if (db->Execute(s).IsError()) { std::cerr << "CanonDB DDL 실패\n"; return false; }
+    }
+
+    auto t0 = Clock::now();
+    {
+        auto begun = db->BeginTransaction();
+        if (begun.IsError()) { std::cerr << "CanonDB BEGIN: " << begun.Error() << "\n"; return false; }
+        auto txn = std::move(begun).Value();
+        for (int i = 1; i <= kUsers; ++i) {
+            const std::vector<Value> p{int64_t{i}, Tag(i), static_cast<double>(i) * 1.5};
+            auto r = db->Execute(txn, "INSERT INTO users VALUES (?, ?, ?)", p);
+            if (r.IsError()) { std::cerr << "CanonDB users INSERT: " << r.Error() << "\n"; return false; }
+        }
+        for (int i = 1; i <= kOrders; ++i) {
+            const std::vector<Value> p{int64_t{i}, int64_t{(i % kUsers) + 1},
+                                       static_cast<double>(i % 997) + 0.25};
+            auto r = db->Execute(txn, "INSERT INTO orders VALUES (?, ?, ?)", p);
+            if (r.IsError()) { std::cerr << "CanonDB orders INSERT: " << r.Error() << "\n"; return false; }
+        }
+        auto c = txn.Commit();
+        if (c.IsError()) { std::cerr << "CanonDB COMMIT: " << c.Error() << "\n"; return false; }
+    }
+    ms = Ms(t0, Clock::now());
     db->Close();
     return true;
 }
@@ -432,7 +485,7 @@ void RowKB(const char* label, uintmax_t a, uintmax_t b, uintmax_t c) {
 int main() {
     const fs::path dir = fs::temp_directory_path();
     Numbers canon, sq_full, sq_wal;
-    double sq_noprep_ms = 0;
+    double canon_noprep_ms = 0, sq_noprep_ms = 0;
 
     std::cout << "=========================================================================\n";
     std::cout << " CanonDB vs SQLite " << sqlite3_libversion()
@@ -444,6 +497,7 @@ int main() {
     if (!RunCanon(dir / "cmp_canon.cdb", canon)) return 1;
     if (!RunSqlite(dir / "cmp_sqlite_full.db", false, sq_full)) return 1;
     if (!RunSqlite(dir / "cmp_sqlite_wal.db", true, sq_wal)) return 1;
+    if (!RunCanonNoPrepare(dir / "cmp_canon_np.cdb", canon_noprep_ms)) return 1;
     if (!RunSqliteNoPrepare(dir / "cmp_sqlite_np.db", sq_noprep_ms)) return 1;
 
     std::cout << "  " << std::left << std::setw(34) << "항목" << std::right
@@ -460,9 +514,10 @@ int main() {
     const double frate = 21000.0 / (sq_full.insert_ms / 1000.0);
     const double wrate = 21000.0 / (sq_wal.insert_ms / 1000.0);
     Row3("  초당 행", crate, frate, wrate, "rows/sec");
-    std::cout << "  " << std::left << std::setw(34) << "  (SQLite 를 매번 prepare 시)"
+    std::cout << "  " << std::left << std::setw(34) << "  (문장을 매번 다시 준비하면)"
               << std::right << std::setw(12) << std::fixed << std::setprecision(3)
-              << sq_noprep_ms << std::setw(24) << "" << "  ms\n";
+              << canon_noprep_ms << std::setw(12) << sq_noprep_ms
+              << std::setw(12) << "" << "  ms\n";
     Row3("PK 포인트 조회 p50", canon.point_p50, sq_full.point_p50, sq_wal.point_p50, "ms");
     Row3("PK 포인트 조회 p95", canon.point_p95, sq_full.point_p95, sq_wal.point_p95, "ms");
     Row3("범위 스캔 1,000행 p50", canon.range_p50, sq_full.range_p50, sq_wal.range_p50, "ms");
@@ -483,6 +538,9 @@ int main() {
     RowKB("  VACUUM 후", canon.log_after_vacuum, sq_full.log_after_vacuum,
           sq_wal.log_after_vacuum);
 
+    std::cout << "\n  적재는 양쪽 다 문장을 한 번만 준비해 재사용합니다";
+    std::cout << " (CanonDB Database::Prepare,\n";
+    std::cout << "  SQLite sqlite3_prepare_v2). 괄호 줄은 둘 다 매번 다시 준비한 값입니다.\n";
     std::cout << "\n  내구성 설정: CanonDB sync_wal_on_commit=true (기본값),\n";
     std::cout << "               SQLite FULL = journal_mode=DELETE + synchronous=FULL,\n";
     std::cout << "               SQLite WAL  = journal_mode=WAL    + synchronous=NORMAL\n";
