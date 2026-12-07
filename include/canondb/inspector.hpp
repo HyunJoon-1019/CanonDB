@@ -168,6 +168,12 @@ struct InspectedWalFrame {
     uint32_t page_id = kInvalidPageId;
     uint16_t offset = 0;
     uint16_t data_len = 0;
+    /// Spec 3.2: 9, 17 or 25 depending on the two omission bits below.
+    uint16_t meta_len = 0;
+    /// lsn was not stored in this frame; it is the previous frame's lsn + 1.
+    bool lsn_implied = false;
+    /// txn_id was not stored in this frame; it is the previous frame's.
+    bool txn_implied = false;
     std::string old_hex_preview;
     std::string new_hex_preview;
 };

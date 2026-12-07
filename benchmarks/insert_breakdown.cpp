@@ -246,14 +246,11 @@ const char* WalTypeName(detail::WalRecordType t) {
     return "?";
 }
 
-/// 프레임 크기 = 8(헤더) + payload_len. payload_len 은 명세 3.2 의 타입별
-/// 공식을 그대로 씁니다 — PageDelta 만 전·후 이미지를 둘 다 담습니다.
+/// 프레임이 디스크에서 실제로 잡은 바이트. 명세 3.2 의 생략 비트 때문에
+/// 타입과 data_len 만으로는 길이가 나오지 않으니, 다시 계산하지 않고 파서가
+/// 알려준 것을 그대로 씁니다.
 uint64_t FrameBytesOf(const detail::WalRecord& r) {
-    const uint64_t data_len = r.new_bytes.size();
-    const uint64_t payload = (r.type == detail::WalRecordType::PageDelta)
-                                 ? 25u + data_len * 2u
-                                 : 25u + data_len;
-    return 8u + payload;
+    return r.frame_bytes;
 }
 
 /// PageDelta 는 같은 타입이라도 쓰는 자리가 달라 비용 성격이 다릅니다

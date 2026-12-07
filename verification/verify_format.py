@@ -976,14 +976,26 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
     if magic != b"CNWL":
         raise ValueError(f"Invalid WAL magic: {magic!r}")
     version = u32_le(data, 4)
-    if version != 1:
-        raise ValueError(f"Unexpected WAL version {version}, expected 1")
+    if version not in (1, 2):
+        raise ValueError(f"Unexpected WAL version {version}, expected 1 or 2")
     reserved = u64_le(data, 8)
     if reserved != 0:
         raise ValueError(f"Unexpected WAL reserved field {reserved}")
 
+    # 명세 3.2 — 버전 2 페이로드는 첫 바이트가 type_flags 이고, 그 비트 6/7 이
+    # lsn / txn_id 필드의 생략을 알립니다. 생략된 값은 바로 앞 프레임에서
+    # 이어받습니다(lsn 은 +1, txn_id 는 그대로). 버전 1 은 생략 비트가 없는
+    # 고정 25바이트 메타이고 필드 순서가 lsn | txn_id | type | ... 였습니다.
+    LSN_IMPLIED = 0x40
+    TXN_IMPLIED = 0x80
+    # txn_id 를 반드시 명시해야 하는 타입 — 프레임 하나가 깨진 뒤의 진단
+    # 경로가 이어받을 값을 모르기 때문입니다.
+    TXN_MUST_BE_EXPLICIT = (1, 2, 3, 5)  # BeginTxn / CommitTxn / AbortTxn / Checkpoint
+
     pos = 16
     frames: List[Dict[str, Any]] = []
+    prev_lsn: Optional[int] = None
+    prev_txn_id: Optional[int] = None
     while pos < len(data):
         if pos + 8 > len(data):
             raise ValueError(f"Truncated WAL frame header at byte offset {pos}")
@@ -1000,27 +1012,84 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
             raise ValueError(
                 f"WAL frame CRC mismatch at offset {pos}: stored=0x{stored_crc:08x}, calc=0x{calc_crc:08x}"
             )
-        if payload_len < 25:
-            raise ValueError(f"WAL frame payload_len={payload_len} < 25B meta")
-        lsn = u64_le(payload, 0)
-        txn_id = u64_le(payload, 8)
-        rtype = payload[16]
-        page_id = u32_le(payload, 17)
-        offset = u16_le(payload, 21)
-        data_len = u16_le(payload, 23)
+
+        if version == 1:
+            if payload_len < 25:
+                raise ValueError(f"WAL frame payload_len={payload_len} < 25B meta at offset {pos}")
+            meta_len = 25
+            lsn = u64_le(payload, 0)
+            txn_id = u64_le(payload, 8)
+            rtype = payload[16]
+            page_id = u32_le(payload, 17)
+            offset = u16_le(payload, 21)
+            data_len = u16_le(payload, 23)
+        else:
+            if payload_len < 9:
+                raise ValueError(f"WAL frame payload_len={payload_len} < 9B meta at offset {pos}")
+            type_flags = payload[0]
+            rtype = type_flags & 0x3F
+            lsn_implied = bool(type_flags & LSN_IMPLIED)
+            txn_implied = bool(type_flags & TXN_IMPLIED)
+            meta_len = 1 + (0 if lsn_implied else 8) + (0 if txn_implied else 8) + 4 + 2 + 2
+            if payload_len < meta_len:
+                raise ValueError(
+                    f"WAL frame at offset {pos} declares meta_len={meta_len} "
+                    f"but payload_len is only {payload_len}"
+                )
+            # 파일의 첫 프레임은 이어받을 앞 프레임이 없으므로 둘 다 명시해야 합니다.
+            if prev_lsn is None and (lsn_implied or txn_implied):
+                raise ValueError(
+                    f"First WAL frame at offset {pos} omits lsn/txn_id "
+                    f"(type_flags=0x{type_flags:02x}) but has no preceding frame to inherit from"
+                )
+            if rtype in TXN_MUST_BE_EXPLICIT and txn_implied:
+                raise ValueError(
+                    f"{WAL_TYPES.get(rtype, rtype)} at offset {pos} must carry an explicit txn_id"
+                )
+            cur = 1
+            if lsn_implied:
+                lsn = prev_lsn + 1
+            else:
+                lsn = u64_le(payload, cur)
+                cur += 8
+            if txn_implied:
+                txn_id = prev_txn_id
+            else:
+                txn_id = u64_le(payload, cur)
+                cur += 8
+            page_id = u32_le(payload, cur)
+            offset = u16_le(payload, cur + 4)
+            data_len = u16_le(payload, cur + 6)
+            # 생략할 수 있으면 반드시 생략해야 합니다 — 안 한 기록은 형식 위반이고
+            # 앞뒤 두 프레임만 보면 드러납니다.
+            if not lsn_implied and prev_lsn is not None and lsn == prev_lsn + 1:
+                raise ValueError(
+                    f"WAL frame at offset {pos} spells out lsn={lsn} although it is the "
+                    f"previous frame's lsn+1: bit 6 (LSN_IMPLIED) must be set"
+                )
+            if (
+                not txn_implied
+                and prev_txn_id is not None
+                and rtype not in TXN_MUST_BE_EXPLICIT
+                and txn_id == prev_txn_id
+            ):
+                raise ValueError(
+                    f"WAL frame at offset {pos} spells out txn_id={txn_id} although it is "
+                    f"the previous frame's: bit 7 (TXN_IMPLIED) must be set"
+                )
 
         if rtype not in WAL_TYPES:
             raise ValueError(f"Unknown WAL record type {rtype} at offset {pos}")
         leaf_entry: Optional[Dict[str, Any]] = None
         if rtype == 4:  # PageDelta
-            if payload_len != 25 + 2 * data_len or offset + data_len > PAGE_SIZE:
+            if payload_len != meta_len + 2 * data_len or offset + data_len > PAGE_SIZE:
                 raise ValueError(f"Invalid PageDelta lengths at offset {pos}")
         elif rtype == 6:  # PageInit
             # 명세 3.2: 페이로드는 페이지의 앞 data_len 바이트이고 그 뒤는
             # 전부 0x00 이다. offset 은 쓰지 않는다. 기록하는 쪽은 뒤쪽 0x00 을
             # 최대한 잘라야 하므로, data_len > 0 이면 마지막 바이트가 0 이
             # 아니어야 한다 (data_len == 0 은 전체가 0x00 인 페이지).
-            if payload_len != 25 + data_len or data_len > PAGE_SIZE:
+            if payload_len != meta_len + data_len or data_len > PAGE_SIZE:
                 raise ValueError(f"Invalid PageInit lengths at offset {pos}")
             if offset != 0:
                 raise ValueError(
@@ -1028,32 +1097,34 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
                 )
             if page_id == INVALID_PAGE_ID:
                 raise ValueError(f"PageInit at offset {pos} has no page_id")
-            if data_len > 0 and payload[25 + data_len - 1] == 0:
+            if data_len > 0 and payload[meta_len + data_len - 1] == 0:
                 raise ValueError(
                     f"PageInit at offset {pos} is not trimmed: "
                     f"data_len={data_len} but its last byte is 0x00"
                 )
         elif rtype in (8, 9):  # BTreeLeafInsert / BTreeLeafDelete
-            if payload_len != 25 + data_len:
+            if payload_len != meta_len + data_len:
                 raise ValueError(f"Invalid {WAL_TYPES[rtype]} lengths at offset {pos}")
             if offset != 0:
                 raise ValueError(
                     f"{WAL_TYPES[rtype]} at offset {pos} must leave offset unused, got {offset}"
                 )
-            leaf_entry = parse_btree_leaf_payload(payload[25 : 25 + data_len], pos, WAL_TYPES[rtype])
+            leaf_entry = parse_btree_leaf_payload(
+                payload[meta_len : meta_len + data_len], pos, WAL_TYPES[rtype]
+            )
         elif rtype == 10:  # SlotInsert
             # 명세 3.2: old_bytes 를 싣지 않고, offset 은 바이트 오프셋이 아니라
             # 슬롯 인덱스입니다. data_len 은 row_stride 라서 여기서는 길이
             # 공식만 봅니다 — row_stride / capacity 교차 검증은 데이터 파일의
             # 페이지 헤더가 있어야 하므로 verify_db 에서 합니다.
-            if payload_len != 25 + data_len:
+            if payload_len != meta_len + data_len:
                 raise ValueError(f"Invalid SlotInsert lengths at offset {pos}")
             if data_len == 0:
                 raise ValueError(f"SlotInsert at offset {pos} has data_len=0")
             if page_id == INVALID_PAGE_ID:
                 raise ValueError(f"SlotInsert at offset {pos} must name a TupleData page")
         else:
-            if payload_len != 25 or data_len != 0:
+            if payload_len != meta_len or data_len != 0:
                 raise ValueError(f"Invalid {WAL_TYPES[rtype]} lengths at offset {pos}")
 
         frames.append(
@@ -1065,9 +1136,12 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
                 "offset": offset,
                 "leaf_entry": leaf_entry,
                 "data_len": data_len,
+                "meta_len": meta_len,
                 "crc32": stored_crc,
             }
         )
+        prev_lsn = lsn
+        prev_txn_id = txn_id
         pos += 8 + payload_len
 
     return {

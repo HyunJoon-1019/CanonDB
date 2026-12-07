@@ -3,6 +3,7 @@
 #include "canondb/inspector.hpp"
 #include "canondb/detail/disk_manager.hpp"
 #include "canondb/detail/wal.hpp"
+#include "canondb/detail/crc32.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3074,4 +3075,356 @@ TEST(CanonBTreeSplitTest, RightEdgeAppendFillsLeavesInsteadOfHalvingThem) {
         std::filesystem::remove(snap_db, ec);
         std::filesystem::remove(snap_wal, ec);
     }
+}
+
+namespace {
+
+// WAL 프레임을 테스트에서 직접 뜯어 보고 다시 적기 위한 리틀엔디언 보조
+// 함수들. 명세의 바이트 배치를 테스트가 **직접** 알고 있어야 엔진의 헬퍼를
+// 같이 쓰다가 둘이 함께 틀리는 일이 없습니다.
+uint16_t WalTestGetU16(const uint8_t* p) {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8));
+}
+uint32_t WalTestGetU32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+uint64_t WalTestGetU64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) v = (v << 8) | static_cast<uint64_t>(p[i]);
+    return v;
+}
+void WalTestPutU16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+void WalTestPutU32(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+}
+void WalTestPutU64(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+}
+
+std::vector<uint8_t> WalTestReadWholeFile(const std::filesystem::path& p) {
+    std::vector<uint8_t> bytes;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(p, ec);
+    if (ec) return bytes;
+    bytes.resize(static_cast<size_t>(size));
+    if (bytes.empty()) return bytes;
+    std::ifstream in(p, std::ios::binary);
+    if (!in.good()) return {};
+    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (in.gcount() != static_cast<std::streamsize>(bytes.size())) return {};
+    return bytes;
+}
+
+} // namespace
+
+TEST(CanonWalMetaCompactionTest, OmitsLsnAndTxnIdWhenThePreviousFrameAlreadyCarriesThem) {
+    // WAL 레코드 하나에는 프레임 머리말 8 B 와 페이로드 메타 25 B, 합쳐 33 B 가
+    // 붙어 있었습니다. 그 25 B 중 16 B 가 lsn 과 txn_id 인데, lsn 은 프레임마다
+    // 하나씩만 쓰이고 txn_id 는 한 트랜잭션이 연달아 쓰는 동안 그대로입니다 —
+    // 즉 두 값 모두 **바로 앞 프레임에서 그대로 따라옵니다.**
+    //
+    // 그래서 따라올 수 있으면 싣지 않고 type 바이트의 비트 6·7 로 알립니다
+    // (명세 3.2). BTreeLeafInsert 는 실어야 하는 것이 8바이트 키와 6바이트 RID
+    // 뿐인데 레코드 하나가 51 B 였습니다.
+    TempDb tmp("wal_meta_compaction");
+    DbConfig cfg;
+    cfg.sync_wal_on_commit = false;
+    cfg.auto_checkpoint_wal_bytes = 0;  // 재는 동안 WAL 이 잘려 나가지 않게
+    auto open = Database::Open(tmp.Path(), cfg);
+    ASSERT_TRUE(open.IsOk()) << open.Error();
+    auto db = std::move(open).Value();
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL);").IsOk());
+    ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_grp ON t (grp);").IsOk());
+
+    const int64_t kRows = 600;
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int64_t i = 0; i < kRows; ++i) {
+        auto ins = db->Execute("INSERT INTO t VALUES (?, ?);",
+                               {Value{i}, Value{(i * 7919) % 97}});
+        ASSERT_TRUE(ins.IsOk()) << i << ": " << ins.Error();
+    }
+    ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+    auto wr = DatabaseInspector::InspectWal(*db);
+    ASSERT_TRUE(wr.IsOk()) << wr.Error();
+    const auto& rep = wr.Value();
+    ASSERT_TRUE(rep.header_valid) << "WAL 헤더가 유효하지 않습니다";
+    EXPECT_EQ(rep.version, 2u) << "쓰는 쪽은 버전 2 만 적어야 합니다";
+    ASSERT_GT(rep.frames.size(), 100u) << "프레임이 " << rep.frames.size() << "개뿐입니다";
+
+    // 파일의 첫 프레임은 이어받을 앞 프레임이 없으므로 둘 다 명시해야 합니다.
+    EXPECT_FALSE(rep.frames[0].lsn_implied)
+        << "첫 프레임이 lsn 을 생략했습니다 — 이어받을 앞 프레임이 없습니다";
+    EXPECT_FALSE(rep.frames[0].txn_implied)
+        << "첫 프레임이 txn_id 를 생략했습니다";
+    EXPECT_EQ(rep.frames[0].meta_len, 25u);
+
+    // lsn 은 프레임마다 정확히 1 씩 올라야 하고(한 파일 안에서), 그래서 첫
+    // 프레임을 뺀 전부가 lsn 을 생략할 수 있어야 합니다.
+    size_t meta9 = 0, meta17 = 0, meta25 = 0;
+    size_t lsn_spelled_out = 0;
+    uint64_t prev_lsn = 0;
+    for (size_t i = 0; i < rep.frames.size(); ++i) {
+        const auto& f = rep.frames[i];
+        if (i > 0) {
+            EXPECT_EQ(f.lsn, prev_lsn + 1)
+                << "프레임 " << i << " 의 lsn 이 " << f.lsn << " 로 앞 프레임("
+                << prev_lsn << ")의 +1 이 아닙니다";
+            if (!f.lsn_implied) ++lsn_spelled_out;
+        }
+        prev_lsn = f.lsn;
+        if (f.meta_len == 9) ++meta9;
+        else if (f.meta_len == 17) ++meta17;
+        else if (f.meta_len == 25) ++meta25;
+        else ADD_FAILURE() << "프레임 " << i << " 의 meta_len 이 " << f.meta_len
+                           << " 입니다 — 9 / 17 / 25 중 하나여야 합니다";
+    }
+    EXPECT_EQ(lsn_spelled_out, 0u)
+        << lsn_spelled_out << "개 프레임이 앞 프레임의 lsn+1 인데도 lsn 을 적어 냈습니다";
+
+    std::cout << "[wal-meta] 프레임 " << rep.frames.size() << "개 — meta 9B "
+              << meta9 << ", 17B " << meta17 << ", 25B " << meta25 << std::endl;
+    // 데이터 레코드는 거의 전부 두 비트가 서야 합니다. BeginTxn / CommitTxn 은
+    // txn_id 를 명시하므로(진단 경로 때문) 17 B 로 남습니다.
+    EXPECT_GT(meta9, rep.frames.size() * 9 / 10)
+        << "두 비트가 다 선 프레임이 " << meta9 << "개뿐입니다 — 생략이 거의 안 되고 있습니다";
+    EXPECT_LE(meta25, 1u) << "메타를 통째로 싣는 프레임이 " << meta25 << "개입니다";
+
+    // BeginTxn / CommitTxn / AbortTxn / Checkpoint 는 txn_id 를 반드시 싣습니다.
+    // 프레임 하나가 깨진 뒤의 멀쩡한 프레임들을 훑어 커밋된 트랜잭션을
+    // 보고하는 진단 경로가 이어받을 값을 모르기 때문입니다.
+    size_t txn_marker_frames = 0;
+    for (const auto& f : rep.frames) {
+        if (f.type_name == "BeginTxn" || f.type_name == "CommitTxn" ||
+            f.type_name == "AbortTxn" || f.type_name == "Checkpoint") {
+            ++txn_marker_frames;
+            EXPECT_FALSE(f.txn_implied)
+                << f.type_name << " (lsn=" << f.lsn
+                << ") 이 txn_id 를 생략했습니다 — 진단 경로가 이어받을 값을 모릅니다";
+        }
+    }
+    EXPECT_GE(txn_marker_frames, 2u) << "트랜잭션 경계 레코드가 보이지 않습니다";
+
+    // 레코드 하나의 크기에 상한을 겁니다. 8바이트 키 단일 인덱스의
+    // BTreeLeafInsert 는 8(프레임) + 9(메타) + 18(엔트리) = 35 B 입니다.
+    size_t leaf_inserts = 0;
+    uint32_t widest_leaf = 0;
+    for (const auto& f : rep.frames) {
+        if (f.type_name != "BTreeLeafInsert") continue;
+        ++leaf_inserts;
+        widest_leaf = (std::max)(widest_leaf, f.frame_bytes);
+    }
+    ASSERT_GT(leaf_inserts, 100u) << "BTreeLeafInsert 가 " << leaf_inserts << "건뿐입니다";
+    std::cout << "[wal-meta] BTreeLeafInsert " << leaf_inserts << "건, 가장 큰 것 "
+              << widest_leaf << " B" << std::endl;
+    EXPECT_LE(widest_leaf, 40u)
+        << "BTreeLeafInsert 한 건이 " << widest_leaf
+        << " B 입니다 — 8바이트 키라면 35 B 여야 합니다";
+    db->Close();
+}
+
+TEST(CanonWalMetaCompactionTest, ReplaysAWalWrittenInTheOlderVersionOneLayout) {
+    // 버전 1 의 페이로드는 생략 비트가 없는 고정 25바이트 메타이고 필드 순서가
+    // lsn(8) | txn_id(8) | type(1) | page_id(4) | offset(2) | data_len(2) 였습니다.
+    // 읽는 쪽이 그것을 거절하면, 구버전에서 크래시한 뒤 남은 WAL 을 — 복구할
+    // 수 있는 데이터를 — 버리는 것이 됩니다. 그래서 두 배치를 다 받습니다.
+    //
+    // 엔진이 적은 버전 2 WAL 을 **버전 1 배치로 다시 인코딩해서** 복구에
+    // 먹입니다. 읽기 경로를 실제로 통과시켜 보는 것이 요점입니다.
+    TempDb tmp("wal_v1_replay");
+    const int64_t kRows = 400;
+    // 정상 종료는 체크포인트를 돌리고 WAL 을 버립니다. 복구가
+    // 해야 하는 WAL 을 얻으려면 커밋 직후의 다섬타율 떠 두어야 합니다.
+    std::filesystem::path snap_db = tmp.Path();
+    snap_db += ".snap";
+    std::filesystem::path snap_wal = tmp.WalPath();
+    snap_wal += ".snap";
+
+    {
+        DbConfig cfg;
+        cfg.sync_wal_on_commit = true;
+        cfg.auto_checkpoint_wal_bytes = 0;
+        auto open = Database::Open(tmp.Path(), cfg);
+        ASSERT_TRUE(open.IsOk()) << open.Error();
+        auto db = std::move(open).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64 NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < kRows; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                    {Value{i}, Value{i * 3}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+        std::filesystem::copy_file(tmp.Path(), snap_db,
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(tmp.WalPath(), snap_wal,
+                                   std::filesystem::copy_options::overwrite_existing);
+        db->Close();
+    }
+    std::filesystem::copy_file(snap_db, tmp.Path(),
+                               std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                               std::filesystem::copy_options::overwrite_existing);
+
+    // 데이터 파일은 커밋 시점 그대로 두고(체크포인트를 끄었으므로 WAL 이
+    // 복구를 해야 합니다), WAL 만 버전 1 배치로 바꿔 씁니다.
+    const std::vector<uint8_t> v2 = WalTestReadWholeFile(tmp.WalPath());
+    ASSERT_GT(v2.size(), 16u) << "WAL 파일을 읽지 못했습니다";
+    ASSERT_EQ(WalTestGetU32(v2.data() + 4), 2u) << "엔진이 버전 2 를 적지 않았습니다";
+
+    std::vector<uint8_t> v1;
+    v1.insert(v1.end(), v2.begin(), v2.begin() + 4);  // "CNWL"
+    WalTestPutU32(v1, 1u);                                // 버전 1
+    WalTestPutU64(v1, 0u);                                // reserved
+
+    size_t pos = 16;
+    size_t reencoded = 0;
+    uint64_t prev_lsn = 0, prev_txn = 0;
+    bool has_prev = false;
+    while (pos + 8 <= v2.size()) {
+        const uint32_t payload_len = WalTestGetU32(v2.data() + pos);
+        ASSERT_LE(pos + 8 + payload_len, v2.size()) << "프레임 " << reencoded << " 가 잘렸습니다";
+        const uint8_t* p = v2.data() + pos + 8;
+
+        const uint8_t type_flags = p[0];
+        const uint8_t rtype = static_cast<uint8_t>(type_flags & 0x3Fu);
+        const bool lsn_implied = (type_flags & 0x40u) != 0u;
+        const bool txn_implied = (type_flags & 0x80u) != 0u;
+        ASSERT_TRUE(has_prev || (!lsn_implied && !txn_implied))
+            << "첫 프레임이 생략 비트를 세웠습니다";
+        size_t cur = 1;
+        uint64_t lsn = 0, txn = 0;
+        if (lsn_implied) { lsn = prev_lsn + 1; } else { lsn = WalTestGetU64(p + cur); cur += 8; }
+        if (txn_implied) { txn = prev_txn; } else { txn = WalTestGetU64(p + cur); cur += 8; }
+        const uint32_t page_id = WalTestGetU32(p + cur);
+        const uint16_t offset = WalTestGetU16(p + cur + 4);
+        const uint16_t data_len = WalTestGetU16(p + cur + 6);
+        const size_t meta_len = cur + 8;
+        const size_t body_len = payload_len - meta_len;
+
+        // 버전 1 페이로드를 조립합니다.
+        std::vector<uint8_t> pay;
+        WalTestPutU64(pay, lsn);
+        WalTestPutU64(pay, txn);
+        pay.push_back(rtype);
+        WalTestPutU32(pay, page_id);
+        WalTestPutU16(pay, offset);
+        WalTestPutU16(pay, data_len);
+        pay.insert(pay.end(), p + meta_len, p + meta_len + body_len);
+        ASSERT_EQ(pay.size(), 25u + body_len);
+
+        WalTestPutU32(v1, static_cast<uint32_t>(pay.size()));
+        WalTestPutU32(v1, detail::Crc32::Compute(pay.data(), pay.size()));
+        v1.insert(v1.end(), pay.begin(), pay.end());
+
+        prev_lsn = lsn;
+        prev_txn = txn;
+        has_prev = true;
+        ++reencoded;
+        pos += 8 + payload_len;
+    }
+    ASSERT_EQ(pos, v2.size()) << "버전 2 WAL 을 끝까지 읽지 못했습니다";
+    ASSERT_GT(reencoded, 50u) << "다시 인코딩한 프레임이 " << reencoded << "개뿐입니다";
+    std::cout << "[wal-v1] 프레임 " << reencoded << "개를 버전 1 배치로 다시 적었습니다: "
+              << v2.size() << " B -> " << v1.size() << " B" << std::endl;
+    EXPECT_GT(v1.size(), v2.size())
+        << "버전 1 은 메타를 통째로 싣으므로 더 커야 합니다";
+
+    {
+        std::ofstream out(tmp.WalPath(), std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.good());
+        out.write(reinterpret_cast<const char*>(v1.data()),
+                  static_cast<std::streamsize>(v1.size()));
+        out.flush();
+        ASSERT_TRUE(out.good());
+    }
+
+    // 버전 1 WAL 로 복구해도 모든 행이 돌아와야 합니다.
+    auto reopened = Database::Open(tmp.Path());
+    ASSERT_TRUE(reopened.IsOk()) << "버전 1 WAL 복구 실패: " << reopened.Error();
+    auto db = std::move(reopened).Value();
+    auto seq = db->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(seq.IsOk()) << seq.Error();
+    EXPECT_EQ(std::get<int64_t>(seq.Value().rows[0][0]), kRows)
+        << "버전 1 WAL 에서 복구된 행 수가 다릅니다";
+    auto idx = db->Execute("SELECT COUNT(*) FROM t WHERE id >= 0;");
+    ASSERT_TRUE(idx.IsOk()) << idx.Error();
+    EXPECT_EQ(std::get<int64_t>(idx.Value().rows[0][0]), kRows)
+        << "버전 1 WAL 복구 뒤 인덱스 스캔과 순차 스캔이 갈립니다";
+    for (int64_t probe : {int64_t{0}, kRows / 2, kRows - 1}) {
+        auto one = db->Execute("SELECT v FROM t WHERE id = ?;", {Value{probe}});
+        ASSERT_TRUE(one.IsOk()) << probe << ": " << one.Error();
+        ASSERT_EQ(one.Value().rows.size(), 1u) << "id=" << probe << " 를 못 찾습니다";
+        EXPECT_EQ(std::get<int64_t>(one.Value().rows[0][0]), probe * 3);
+    }
+    db->Close();
+
+    std::error_code ec;
+    std::filesystem::remove(snap_db, ec);
+    std::filesystem::remove(snap_wal, ec);
+}
+
+TEST(CanonWalMetaCompactionTest, StartsAFreshFrameChainAfterTheWalIsReset) {
+    // 체크포인트는 WAL 을 비웁니다. 그러면 이어받을 앞 프레임도 없어지므로
+    // 그 뒤의 첫 프레임은 lsn 과 txn_id 를 모두 실어야 합니다. 이 자리를
+    // 놓치면 앞 프레임이 파일에 없는데도 "앞 프레임 + 1" 이라고 적힌 WAL 이
+    // 생기고, 복구가 엉뚱한 lsn 으로 시작합니다.
+    TempDb tmp("wal_meta_after_reset");
+    DbConfig cfg;
+    cfg.sync_wal_on_commit = false;
+    cfg.auto_checkpoint_wal_bytes = 0;
+    auto open = Database::Open(tmp.Path(), cfg);
+    ASSERT_TRUE(open.IsOk()) << open.Error();
+    auto db = std::move(open).Value();
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64 NOT NULL);").IsOk());
+
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int64_t i = 0; i < 200; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{i}, Value{i}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+    auto cp = db->Checkpoint();
+    ASSERT_TRUE(cp.IsOk()) << cp.Error();
+
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int64_t i = 200; i < 400; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{i}, Value{i}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+    auto wr = DatabaseInspector::InspectWal(*db);
+    ASSERT_TRUE(wr.IsOk()) << wr.Error();
+    const auto& rep = wr.Value();
+    ASSERT_FALSE(rep.frames.empty())
+        << "버린 WAL 에서 프레임을 하나도 읽지 못했습니다 — 첫 프레임이 "
+        << "없는 앞 프레임을 이어받게다고 적혀 있으면 파서가 거기서 멈춙니다"
+        << " (corrupt_tail=" << rep.corrupt_tail_detected << ")";
+    EXPECT_FALSE(rep.frames[0].lsn_implied)
+        << "체크포인트로 버린 WAL 의 첫 프레임이 lsn 을 생략했습니다";
+    EXPECT_FALSE(rep.frames[0].txn_implied)
+        << "체크포인트로 비운 WAL 의 첫 프레임이 txn_id 를 생략했습니다";
+    // 이어지는 lsn 은 체크포인트 전 번호를 그대로 이어받습니다 — 1 부터
+    // 다시 세지 않습니다.
+    EXPECT_GT(rep.frames[0].lsn, 100u)
+        << "첫 프레임의 lsn 이 " << rep.frames[0].lsn << " 입니다 — 번호를 되돌렸습니다";
+    db->Close();
+
+    // 비운 뒤의 WAL 로도 복구가 됩니다.
+    auto reopened = Database::Open(tmp.Path());
+    ASSERT_TRUE(reopened.IsOk()) << reopened.Error();
+    auto db2 = std::move(reopened).Value();
+    auto seq = db2->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(seq.IsOk()) << seq.Error();
+    EXPECT_EQ(std::get<int64_t>(seq.Value().rows[0][0]), 400);
+    db2->Close();
 }
