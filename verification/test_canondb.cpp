@@ -2758,3 +2758,320 @@ TEST(CanonPreparedStatementTest, ReusesOneParseAcrossManyExecutions) {
         db->Close();
     }
 }
+
+
+namespace {
+
+// 인덱스 키를 숫자로 읽습니다. 이 테스트가 보는 인덱스는 둘 다 INT64
+// 한 컬럼이라 key_display 가 10진수 문자열입니다. 문자열끼리 비교하면
+// "10" < "9" 가 되므로 숫자로 바꿔서 봅니다.
+long long ParseInt64Key(const std::string& disp) {
+    return std::stoll(disp);
+}
+
+// 리프들의 채움률과 체인 상태. 분할 지점을 건드리면 제일 먼저 깨질 수
+// 있는 곳이라 같이 봅니다.
+struct LeafShape {
+    uint32_t leaves = 0;
+    uint32_t max_keys = 0;
+    uint64_t entries = 0;
+    double fill = 0.0;
+    uint32_t chain_len = 0;
+    bool chain_ok = false;  // next_leaf 가 리프 전체를 한 줄로 잇는지
+    bool ordered = false;   // 체인을 따라가며 (키, RID) 가 단조 증가하는지
+};
+
+LeafShape ReadLeafShape(canondb::Database& db, const char* index_name) {
+    LeafShape sh;
+    auto bt_res = canondb::DatabaseInspector::InspectBTree(db, index_name);
+    if (bt_res.IsError()) return sh;
+    const auto& bt = bt_res.Value();
+
+    std::unordered_map<uint32_t, const canondb::InspectedBTreeNode*> by_pid;
+    std::set<uint32_t> has_predecessor;
+    for (const auto& nd : bt.nodes) {
+        by_pid[nd.page_id] = &nd;
+        if (!nd.is_leaf) continue;
+        ++sh.leaves;
+        sh.entries += nd.key_count;
+        sh.max_keys = (std::max)(sh.max_keys, static_cast<uint32_t>(nd.max_keys));
+        if (nd.next_leaf != canondb::kInvalidPageId) {
+            has_predecessor.insert(nd.next_leaf);
+        }
+    }
+    if (sh.leaves != 0 && sh.max_keys != 0) {
+        sh.fill = static_cast<double>(sh.entries) /
+                  (static_cast<double>(sh.leaves) * static_cast<double>(sh.max_keys));
+    }
+
+    // 체인의 머리를 찾습니다. 아무도 가리키지 않는 리프가 정확히 하나여야
+    // 합니다. 둘 이상이면 체인이 끊어진 것입니다.
+    uint32_t head = canondb::kInvalidPageId;
+    uint32_t head_count = 0;
+    for (const auto& nd : bt.nodes) {
+        if (nd.is_leaf && has_predecessor.count(nd.page_id) == 0) {
+            ++head_count;
+            head = nd.page_id;
+        }
+    }
+    if (head_count != 1) return sh;
+
+    // 체인을 따라가며 길이와 (키, RID) 순서를 봅니다.
+    std::vector<std::pair<long long, std::pair<uint32_t, uint16_t>>> seq;
+    std::set<uint32_t> seen;
+    uint32_t pid = head;
+    while (pid != canondb::kInvalidPageId && seen.insert(pid).second) {
+        auto it = by_pid.find(pid);
+        if (it == by_pid.end() || !it->second->is_leaf) break;
+        for (const auto& e : it->second->entries) {
+            seq.push_back({ParseInt64Key(e.key_display), {e.rid_page_id, e.rid_slot_idx}});
+        }
+        ++sh.chain_len;
+        pid = it->second->next_leaf;
+    }
+    sh.chain_ok = (sh.chain_len == sh.leaves) &&
+                  (seq.size() == static_cast<size_t>(sh.entries));
+    sh.ordered = std::is_sorted(seq.begin(), seq.end());
+    return sh;
+}
+
+} // namespace
+
+TEST(CanonBTreeSplitTest, RightEdgeAppendFillsLeavesInsteadOfHalvingThem) {
+    // 리프가 꽉 차면 반으로 가릅니다. 그런데 차례로 올라가는 키(자동 증가
+    // PK, 타임스탬프)에서는 삽입이 늘 맨 오른쪽 리프로 가므로, 반으로 가르면
+    // **모든** 리프가 절반만 찬 트리가 됩니다. 노드 수가 두 배가 되고 그만큼
+    // PageInit 과 분할 델타(PageDelta, 전·후를 둘 다 싣는다)가 더 쌓입니다.
+    //
+    // 그래서 맨 오른쪽 리프의 끝에 붙는 삽입이면 왼쪽을 꽉 채운 채 새 키만
+    // 오른쪽으로 보냅니다. 다음 삽입도 그 노드로 가므로 끝까지 채워집니다.
+
+    // 1. 올라가는 키 — 리프가 거의 꽉 차야 합니다. 고치기 전에는 50.7% 입니다.
+    {
+        TempDb tmp("btree_split_asc");
+        DbConfig cfg;
+        cfg.sync_wal_on_commit = false;
+        auto open = Database::Open(tmp.Path(), cfg);
+        ASSERT_TRUE(open.IsOk()) << open.Error();
+        auto db = std::move(open).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL);").IsOk());
+
+        const int64_t kRows = 21000;
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < kRows; ++i) {
+            auto ins = db->Execute("INSERT INTO t VALUES (?, ?);", {Value{i}, Value{i}});
+            ASSERT_TRUE(ins.IsOk()) << i << ": " << ins.Error();
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        const auto sh = ReadLeafShape(*db, "__pk_t_id");
+        ASSERT_GT(sh.leaves, 10u) << "리프가 " << sh.leaves << "개뿐이라 검사 의미가 없습니다";
+        std::cout << "[split] 올라가는 키: 리프 " << sh.leaves << "개, 채움 "
+                  << (100.0 * sh.fill) << "%" << std::endl;
+        EXPECT_GT(sh.fill, 0.85)
+            << "올라가는 키인데 리프 채움률이 " << (100.0 * sh.fill)
+            << "% 입니다. 맨 오른쪽 끝에 붙는 삽입에서도 반으로 가르고 있습니다";
+
+        EXPECT_TRUE(sh.chain_ok)
+            << "리프 체인 길이 " << sh.chain_len << " != 리프 수 " << sh.leaves;
+        EXPECT_TRUE(sh.ordered) << "체인을 따라간 (키, RID) 가 정렬되어 있지 않습니다";
+
+        // 인덱스 스캔과 순차 스캔의 답이 같아야 합니다.
+        auto seq = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(seq.IsOk()) << seq.Error();
+        EXPECT_EQ(std::get<int64_t>(seq.Value().rows[0][0]), kRows);
+        auto idx = db->Execute("SELECT COUNT(*) FROM t WHERE id >= 0 AND id < 21000;");
+        ASSERT_TRUE(idx.IsOk()) << idx.Error();
+        EXPECT_EQ(std::get<int64_t>(idx.Value().rows[0][0]), kRows)
+            << "인덱스 스캔과 순차 스캔이 갈립니다";
+
+        // 분할 지점 바로 옆이 가장 위험하므로 경계값을 하나씩 찾아봅니다.
+        for (int64_t probe : {int64_t{0}, int64_t{1}, kRows / 2, kRows - 2, kRows - 1}) {
+            auto one = db->Execute("SELECT grp FROM t WHERE id = ?;", {Value{probe}});
+            ASSERT_TRUE(one.IsOk()) << probe << ": " << one.Error();
+            ASSERT_EQ(one.Value().rows.size(), 1u) << "id=" << probe << " 를 못 찾습니다";
+            EXPECT_EQ(std::get<int64_t>(one.Value().rows[0][0]), probe);
+        }
+
+        auto ord = db->Execute("SELECT id FROM t ORDER BY id LIMIT 5;");
+        ASSERT_TRUE(ord.IsOk()) << ord.Error();
+        ASSERT_EQ(ord.Value().rows.size(), 5u);
+        for (size_t r = 0; r < 5; ++r) {
+            EXPECT_EQ(std::get<int64_t>(ord.Value().rows[r][0]), static_cast<int64_t>(r));
+        }
+        db->Close();
+    }
+
+    // 2. 흩어진 키 — 예전처럼 반으로 갈라야 합니다. 끝 분할이 중간 삽입까지
+    //    건드리면 리프가 한 키씩 쪼개지며 트리가 망가지므로 하한을 겁니다.
+    {
+        TempDb tmp("btree_split_scattered");
+        DbConfig cfg;
+        cfg.sync_wal_on_commit = false;
+        auto open = Database::Open(tmp.Path(), cfg);
+        ASSERT_TRUE(open.IsOk()) << open.Error();
+        auto db = std::move(open).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_grp ON t (grp);").IsOk());
+
+        const int64_t kRows = 21000;
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < kRows; ++i) {
+            auto ins = db->Execute("INSERT INTO t VALUES (?, ?);",
+                                   {Value{i}, Value{(i * 7919) % 1000}});
+            ASSERT_TRUE(ins.IsOk()) << i << ": " << ins.Error();
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        const auto sh = ReadLeafShape(*db, "idx_t_grp");
+        ASSERT_GT(sh.leaves, 10u);
+        std::cout << "[split] 흩어진 키: 리프 " << sh.leaves << "개, 채움 "
+                  << (100.0 * sh.fill) << "%" << std::endl;
+        EXPECT_GT(sh.fill, 0.45)
+            << "흩어진 키의 리프 채움률이 " << (100.0 * sh.fill)
+            << "% 로 떨어졌습니다. 끝 분할이 중간 삽입까지 건드린 것 같습니다";
+        EXPECT_TRUE(sh.chain_ok);
+        EXPECT_TRUE(sh.ordered);
+
+        auto idx = db->Execute("SELECT COUNT(*) FROM t WHERE grp >= 0 AND grp < 1000;");
+        ASSERT_TRUE(idx.IsOk()) << idx.Error();
+        EXPECT_EQ(std::get<int64_t>(idx.Value().rows[0][0]), kRows);
+        db->Close();
+    }
+
+    // 3. 끝 분할이 만드는 상태는 "키 하나만 든 오른쪽 노드" 입니다. 삭제
+    //    경로의 재균형 기준(max_keys/2)에서 보면 바로 미달인 노드라, 그
+    //    상태에서 지우고 다시 넣어도 멀쩡해야 합니다.
+    {
+        TempDb tmp("btree_split_delete");
+        auto open = Database::Open(tmp.Path());
+        ASSERT_TRUE(open.IsOk()) << open.Error();
+        auto db = std::move(open).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64 NOT NULL);").IsOk());
+
+        const int64_t kRows = 9000;
+        const int64_t kDeleted = 1500;
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < kRows; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                    {Value{i}, Value{i}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        // 오른쪽 끝에서부터 지웁니다 — 키 하나짜리 노드를 정면으로 때립니다.
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = kRows - 1; i >= kRows - kDeleted; --i) {
+            auto del = db->Execute("DELETE FROM t WHERE id = ?;", {Value{i}});
+            ASSERT_TRUE(del.IsOk()) << i << ": " << del.Error();
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+        auto vac = db->Execute("VACUUM;");
+        ASSERT_TRUE(vac.IsOk()) << vac.Error();
+
+        auto after = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(after.IsOk()) << after.Error();
+        EXPECT_EQ(std::get<int64_t>(after.Value().rows[0][0]), kRows - kDeleted);
+        auto after_idx = db->Execute("SELECT COUNT(*) FROM t WHERE id >= 0;");
+        ASSERT_TRUE(after_idx.IsOk()) << after_idx.Error();
+        EXPECT_EQ(std::get<int64_t>(after_idx.Value().rows[0][0]), kRows - kDeleted)
+            << "삭제 뒤 인덱스 스캔과 순차 스캔이 갈립니다";
+
+        {
+            const auto sh = ReadLeafShape(*db, "__pk_t_id");
+            EXPECT_TRUE(sh.chain_ok) << "삭제 뒤 리프 체인이 깨졌습니다";
+            EXPECT_TRUE(sh.ordered) << "삭제 뒤 (키, RID) 순서가 깨졌습니다";
+        }
+
+        // 지운 자리에 다시 넣을 수 있어야 합니다.
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = kRows - kDeleted; i < kRows; ++i) {
+            auto ins = db->Execute("INSERT INTO t VALUES (?, ?);",
+                                   {Value{i}, Value{i * 2}});
+            ASSERT_TRUE(ins.IsOk()) << i << ": " << ins.Error();
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        auto back = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(back.IsOk()) << back.Error();
+        EXPECT_EQ(std::get<int64_t>(back.Value().rows[0][0]), kRows);
+        auto spot = db->Execute("SELECT v FROM t WHERE id = ?;", {Value{kRows - 1}});
+        ASSERT_TRUE(spot.IsOk()) << spot.Error();
+        ASSERT_EQ(spot.Value().rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(spot.Value().rows[0][0]), (kRows - 1) * 2);
+        {
+            const auto sh = ReadLeafShape(*db, "__pk_t_id");
+            EXPECT_TRUE(sh.chain_ok) << "재삽입 뒤 리프 체인이 깨졌습니다";
+            EXPECT_TRUE(sh.ordered) << "재삽입 뒤 (키, RID) 순서가 깨졌습니다";
+        }
+        db->Close();
+    }
+
+    // 4. 끝 분할을 포함한 적재의 크래시 복구. 분할은 PageInit(새 오른쪽 노드)
+    //    + PageDelta(왼쪽 노드) + 내부 노드 수정으로 적히므로, 복구가 그 셋을
+    //    제대로 돌려야 체인과 순서와 채움률이 살아남습니다.
+    {
+        TempDb tmp("btree_split_recovery");
+        std::filesystem::path snap_db = tmp.Path();
+        snap_db += ".snap";
+        std::filesystem::path snap_wal = tmp.WalPath();
+        snap_wal += ".snap";
+
+        const int64_t kRows = 9000;
+        {
+            auto open = Database::Open(tmp.Path());
+            ASSERT_TRUE(open.IsOk()) << open.Error();
+            auto db = std::move(open).Value();
+            ASSERT_TRUE(db->Execute(
+                "CREATE TABLE t (id INT64 PRIMARY KEY, v INT64 NOT NULL);").IsOk());
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int64_t i = 0; i < kRows; ++i) {
+                ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                        {Value{i}, Value{i}}).IsOk());
+            }
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+            // 커밋 직후, 체크포인트 전의 모습을 떠 둡니다.
+            std::filesystem::copy_file(tmp.Path(), snap_db,
+                                       std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(tmp.WalPath(), snap_wal,
+                                       std::filesystem::copy_options::overwrite_existing);
+            db->Close();
+        }
+
+        auto check = [&](const char* what) {
+            auto open = Database::Open(tmp.Path());
+            ASSERT_TRUE(open.IsOk()) << what << ": " << open.Error();
+            auto db = std::move(open).Value();
+            auto seq = db->Execute("SELECT COUNT(*) FROM t;");
+            ASSERT_TRUE(seq.IsOk()) << what << ": " << seq.Error();
+            EXPECT_EQ(std::get<int64_t>(seq.Value().rows[0][0]), kRows) << what;
+            auto idx = db->Execute("SELECT COUNT(*) FROM t WHERE id >= 0;");
+            ASSERT_TRUE(idx.IsOk()) << what << ": " << idx.Error();
+            EXPECT_EQ(std::get<int64_t>(idx.Value().rows[0][0]), kRows)
+                << what << ": 복구 뒤 인덱스 스캔과 순차 스캔이 갈립니다";
+            const auto sh = ReadLeafShape(*db, "__pk_t_id");
+            EXPECT_TRUE(sh.chain_ok) << what << ": 복구 뒤 리프 체인이 깨졌습니다";
+            EXPECT_TRUE(sh.ordered) << what << ": 복구 뒤 (키, RID) 순서가 깨졌습니다";
+            EXPECT_GT(sh.fill, 0.85)
+                << what << ": 복구 뒤 채움률이 " << (100.0 * sh.fill) << "% 입니다";
+            db->Close();
+        };
+
+        std::filesystem::copy_file(snap_db, tmp.Path(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        check("스냅샷 + WAL 복구");
+
+        // 같은 WAL 을 한 번 더 올려도 같은 결과여야 합니다(멱등).
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        check("같은 WAL 재적용");
+
+        std::error_code ec;
+        std::filesystem::remove(snap_db, ec);
+        std::filesystem::remove(snap_wal, ec);
+    }
+}
