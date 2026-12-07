@@ -2386,3 +2386,374 @@ TEST(CanonSlotInsertWalTest, HeapInsertLogsOneLogicalRecordAndSurvivesRedoUndoRo
         std::filesystem::remove(snap_wal, ec);
     }
 }
+
+TEST(CanonPageInitWalTest, PageInitLogsOnlyTheNonZeroPrefixAndZeroFillsOnRedo) {
+    // PageInit 은 "방금 할당한 페이지가 이렇게 생겼다" 를 적는 레코드입니다.
+    // 전 이미지가 없으니 증폭은 없지만, 8KB 를 통째로 실었습니다. 그런데 페이지를
+    // 새로 만드는 시점에는 그 8KB 가 대부분 0 입니다 — 힙 페이지는 헤더 40 B 와
+    // 비트맵 몇 바이트, 첫 행 row_stride 까지가 내용이고 나머지 슬롯은 전부
+    // 비어 있습니다. 그래서 뒤쪽 0 을 잘라 앞부분만 싣고, 적용기가 8KB 를 0 으로
+    // 채운 뒤 그 앞부분만 올립니다(명세 3.2).
+    //
+    // 1. 로그 모양: 8KB 를 통째로 싣는 PageInit 이 하나도 없어야 합니다.
+    {
+        TempDb tmp("page_init_shape");
+        DbConfig cfg;
+        cfg.sync_wal_on_commit = false;
+        auto db = Database::Open(tmp.Path(), cfg).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, pad CHAR(200) NOT NULL);").IsOk());
+
+        const std::string pad(200, 'x');
+        const int64_t kRows = 1200;
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < kRows; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                    {Value{i}, Value{pad}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        auto wal = DatabaseInspector::InspectWal(*db);
+        ASSERT_TRUE(wal.IsOk()) << wal.Error();
+        int page_inits = 0;
+        int full_page_inits = 0;
+        uint16_t widest = 0;
+        uint64_t total_bytes = 0;
+        for (const auto& f : wal.Value().frames) {
+            if (f.type_name != "PageInit") continue;
+            ++page_inits;
+            total_bytes += f.data_len;
+            widest = (std::max)(widest, f.data_len);
+            if (f.data_len == static_cast<uint16_t>(kPageSize)) ++full_page_inits;
+            EXPECT_EQ(f.offset, 0u) << "PageInit 은 offset 을 쓰지 않습니다";
+            EXPECT_NE(f.page_id, kInvalidPageId) << "PageInit 에 page_id 가 없습니다";
+        }
+        EXPECT_GT(page_inits, 10) << "검사할 PageInit 이 " << page_inits << "건뿐입니다";
+        EXPECT_EQ(full_page_inits, 0)
+            << "8KB 를 통째로 싣는 PageInit 이 " << full_page_inits
+            << "건 있습니다. 뒤쪽 0 을 자르지 않은 것입니다";
+        // 자르기 전에는 건당 정확히 8192 B 였습니다. 평균이 그 절반 아래로
+        // 내려오지 않으면 자르기가 거의 듣지 않은 것입니다.
+        EXPECT_LT(total_bytes, static_cast<uint64_t>(page_inits) * (kPageSize / 2))
+            << "PageInit " << page_inits << "건 평균 " << (total_bytes / page_inits)
+            << " B — 자르기가 듣지 않았습니다";
+        std::cout << "[PageInit] " << page_inits << "건, 평균 "
+                  << (total_bytes / page_inits) << " B, 가장 넓은 것 " << widest
+                  << " B (자르기 전에는 모두 8192 B)" << std::endl;
+
+        auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+        EXPECT_EQ(std::get<int64_t>(cnt.Value().rows[0][0]), kRows);
+        db->Close();
+    }
+
+    // 2. 가장 위험한 자리 — 재사용된 페이지에 PageInit 을 redo 하는 것.
+    //    페이로드가 앞부분뿐이니, 적용기가 8KB 를 0 으로 채우지 않고 덧칠만
+    //    하면 그 페이지에 살던 **다른 테이블의 바이트** 가 뒤쪽에 남습니다.
+    //    그러면 명세 2.3 의 빈 슬롯 불변식이 깨지고, 외부 파서는 비어 있다고
+    //    표시된 슬롯에서 쓰레기를 읽습니다.
+    //
+    //    그 상황을 일부러 만듭니다. 테이블 a 로 페이지를 채워 두고 그 시점의
+    //    .cdb 를 떠 둡니다. 그 다음 a 를 지워 페이지를 프리 리스트로 돌리고,
+    //    테이블 b 를 만들어 같은 페이지를 다시 받습니다. 마지막으로 **옛 .cdb**
+    //    (= a 의 바이트가 그대로 있는 이미지)에 **새 WAL** 을 물려 복구시킵니다.
+    {
+        TempDb tmp("page_init_reuse_redo");
+        std::filesystem::path snap_db = tmp.Path();
+        snap_db += ".snap";
+        std::filesystem::path snap_wal = tmp.WalPath();
+        snap_wal += ".snap";
+
+        const std::string filler(120, 'A');
+        std::vector<uint32_t> reused_pids;
+        {
+            DbConfig cfg;
+            cfg.sync_wal_on_commit = true;
+            auto db = Database::Open(tmp.Path(), cfg).Value();
+            ASSERT_TRUE(db->Execute(
+                "CREATE TABLE a (id INT64 PRIMARY KEY, pad CHAR(120) NOT NULL);").IsOk());
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int64_t i = 0; i < 400; ++i) {
+                ASSERT_TRUE(db->Execute("INSERT INTO a VALUES (?, ?);",
+                                        {Value{i}, Value{filler}}).IsOk());
+            }
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+            // a 의 바이트가 디스크에 앉은 이미지를 떠 둡니다.
+            ASSERT_TRUE(db->Execute("CHECKPOINT;").IsOk());
+            std::filesystem::copy_file(tmp.Path(), snap_db,
+                                       std::filesystem::copy_options::overwrite_existing);
+
+            // 페이지를 프리 리스트로 돌리고, 새 테이블이 같은 페이지를 받게 합니다.
+            ASSERT_TRUE(db->Execute("DROP TABLE a;").IsOk());
+            ASSERT_TRUE(db->Execute(
+                "CREATE TABLE b (id INT64 PRIMARY KEY, tag CHAR(16) NOT NULL);").IsOk());
+            ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+            for (int64_t i = 0; i < 150; ++i) {
+                ASSERT_TRUE(db->Execute("INSERT INTO b VALUES (?, 'b');",
+                                        {Value{i}}).IsOk());
+            }
+            ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+            {
+                const auto pg = DatabaseInspector::InspectPages(*db);
+                ASSERT_TRUE(pg.IsOk()) << pg.Error();
+                for (const auto& ps : pg.Value()) {
+                    if (ps.page_type_name != "TupleData") continue;
+                    reused_pids.push_back(ps.page_id);
+                }
+            }
+            std::filesystem::copy_file(tmp.WalPath(), snap_wal,
+                                       std::filesystem::copy_options::overwrite_existing);
+            db->Close();
+        }
+        ASSERT_FALSE(reused_pids.empty()) << "b 의 힙 페이지를 찾지 못했습니다";
+
+        // 복구 전 이미지의 그 페이지들을 쓰레기로 채웁니다. 프리 경로가 비운
+        // 페이지를 0 으로 밀어 주므로 DROP + 재사용만으로는 이 상황이 디스크에
+        // 남지 않지만, 그 비우기 쓰기가 디스크에 닿기 전에 죽으면 실제로
+        // 이렇게 됩니다. PageInit 은 "페이지를 처음부터 만든다" 는 레코드이니,
+        // 밑에 무엇이 깔려 있었든 결과가 같아야 합니다.
+        auto splat_garbage = [&]() {
+            std::fstream f(tmp.Path(), std::ios::in | std::ios::out | std::ios::binary);
+            ASSERT_TRUE(f.good());
+            const std::vector<char> junk(kPageSize, '«');
+            for (uint32_t pid : reused_pids) {
+                f.seekp(static_cast<std::streamoff>(pid) * kPageSize, std::ios::beg);
+                f.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+            }
+            f.flush();
+            ASSERT_TRUE(f.good());
+        };
+
+        auto check_recovered = [&](const char* what) {
+            auto reopened = Database::Open(tmp.Path());
+            ASSERT_TRUE(reopened.IsOk()) << what << ": " << reopened.Error();
+            auto db = std::move(reopened).Value();
+
+            auto cnt = db->Execute("SELECT COUNT(*) FROM b;");
+            ASSERT_TRUE(cnt.IsOk()) << what << ": " << cnt.Error();
+            EXPECT_EQ(std::get<int64_t>(cnt.Value().rows[0][0]), 150) << what;
+            auto gone = db->Execute("SELECT COUNT(*) FROM a;");
+            EXPECT_TRUE(gone.IsError()) << what << ": 지운 테이블 a 가 살아 있습니다";
+
+            // 재사용된 페이지의 빈 슬롯이 전부 0 이어야 합니다. 0 이 아니면
+            // 거기 남은 것은 테이블 a 의 행 바이트입니다.
+            const auto pages = DatabaseInspector::InspectPages(*db);
+            ASSERT_TRUE(pages.IsOk()) << what << ": " << pages.Error();
+            int checked = 0;
+            for (const auto& ps : pages.Value()) {
+                if (ps.page_type_name != "TupleData") continue;
+                auto det = DatabaseInspector::InspectPage(*db, ps.page_id);
+                ASSERT_TRUE(det.IsOk()) << what << ": " << det.Error();
+                const auto& d = det.Value();
+                ASSERT_EQ(d.raw_bytes.size(), static_cast<size_t>(kPageSize));
+                for (const auto& slot : d.tuple_slots) {
+                    if (slot.occupied) continue;
+                    ++checked;
+                    for (uint16_t bi = 0; bi < d.summary.row_stride; ++bi) {
+                        ASSERT_EQ(d.raw_bytes[slot.offset + bi], 0u)
+                            << what << ": 페이지 " << ps.page_id << " 슬롯 "
+                            << slot.slot_idx << " 는 비어 있는데 본문 " << bi
+                            << "번 바이트가 0 이 아닙니다. PageInit redo 가 "
+                               "8KB 를 0 으로 채우지 않아 그 자리에 깔려 "
+                               "있던 바이트가 남은 것입니다";
+                    }
+                }
+            }
+            EXPECT_GT(checked, 0) << what << ": 검사한 빈 슬롯이 없습니다";
+            db->Close();
+        };
+
+        std::filesystem::copy_file(snap_db, tmp.Path(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        splat_garbage();
+        check_recovered("쓰레기가 깔린 이미지 + 새 WAL 복구");
+
+        // 3. 같은 WAL 을 이미 복구된 파일에 다시 물려도 같은 결과(멱등).
+        //    PageInit 은 덧칠이 아니라 통째 쓰기이므로 몇 번 돌려도 같습니다.
+        std::filesystem::copy_file(snap_wal, tmp.WalPath(),
+                                   std::filesystem::copy_options::overwrite_existing);
+        splat_garbage();
+        check_recovered("쓰레기를 다시 깔고 같은 WAL 재적용");
+
+        std::error_code ec;
+        std::filesystem::remove(snap_db, ec);
+        std::filesystem::remove(snap_wal, ec);
+    }
+}
+
+TEST(CanonPreparedStatementTest, ReusesOneParseAcrossManyExecutions) {
+    // Execute(sql, params) 는 매번 SQL 을 다시 파싱합니다. 같은 INSERT 를 수만
+    // 번 돌리는 적재 경로에서 그 파싱이 전체의 20% 쯤을 가져갑니다
+    // (docs/PERFORMANCE-TODO.md 5번). Prepare 는 파싱을 한 번만 하고 실행마다
+    // 파라미터만 다시 묶습니다.
+    //
+    // 1. 같은 핸들을 여러 번 실행해도 매번 제대로 묶여야 합니다. 파라미터
+    //    묶기가 AST 의 bound_value 자리에만 쓰므로 앞 실행의 값이 덮입니다 —
+    //    그게 깨지면 두 번째 실행부터 첫 실행의 값이 다시 들어갑니다.
+    {
+        TempDb tmp("prepared_rebind");
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL, "
+            "nm CHAR(20) NOT NULL);").IsOk());
+
+        auto ins_res = db->Prepare("INSERT INTO t VALUES (?, ?, ?);");
+        ASSERT_TRUE(ins_res.IsOk()) << ins_res.Error();
+        auto ins = std::move(ins_res).Value();
+        EXPECT_EQ(ins.ParamCount(), 3u);
+        EXPECT_TRUE(ins.IsValid());
+
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < 500; ++i) {
+            auto r = ins.Execute({Value{i}, Value{i % 7}, Value{std::string("n") + std::to_string(i)}});
+            ASSERT_TRUE(r.IsOk()) << i << ": " << r.Error();
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        // 행마다 값이 제대로 들어갔는지. 한 번만 묶이고 재사용되었다면
+        // 500행이 전부 같은 값일 것입니다.
+        auto all = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(all.IsOk()) << all.Error();
+        EXPECT_EQ(std::get<int64_t>(all.Value().rows[0][0]), 500);
+        auto distinct_grp = db->Execute("SELECT COUNT(*) FROM t WHERE grp = 3;");
+        ASSERT_TRUE(distinct_grp.IsOk()) << distinct_grp.Error();
+        int64_t expect_grp3 = 0;
+        for (int64_t i = 0; i < 500; ++i) {
+            if (i % 7 == 3) ++expect_grp3;
+        }
+        EXPECT_EQ(std::get<int64_t>(distinct_grp.Value().rows[0][0]), expect_grp3)
+            << "grp 이 매 실행에 다시 묶이지 않았습니다";
+        auto spot = db->Execute("SELECT nm FROM t WHERE id = 499;");
+        ASSERT_TRUE(spot.IsOk()) << spot.Error();
+        ASSERT_EQ(spot.Value().rows.size(), 1u);
+        EXPECT_EQ(std::get<std::string>(spot.Value().rows[0][0]), "n499");
+
+        // 2. SELECT 핸들도 같은 식으로 다시 쓸 수 있어야 합니다.
+        auto sel_res = db->Prepare("SELECT nm FROM t WHERE id = ?;");
+        ASSERT_TRUE(sel_res.IsOk()) << sel_res.Error();
+        auto sel = std::move(sel_res).Value();
+        for (int64_t i : {0, 42, 199, 499, 7}) {
+            auto r = sel.Execute({Value{i}});
+            ASSERT_TRUE(r.IsOk()) << i << ": " << r.Error();
+            ASSERT_EQ(r.Value().rows.size(), 1u) << "id=" << i;
+            EXPECT_EQ(std::get<std::string>(r.Value().rows[0][0]),
+                      std::string("n") + std::to_string(i))
+                << "id=" << i << " 에서 앞 실행의 값이 그대로 쓰였습니다";
+        }
+
+        // 3. 파라미터 개수가 다르면 오류여야 합니다.
+        auto bad = sel.Execute({Value{int64_t{1}}, Value{int64_t{2}}});
+        EXPECT_TRUE(bad.IsError()) << "파라미터 개수가 안 맞는데 통과했습니다";
+
+        db->Close();
+    }
+
+    // 4. 명시 트랜잭션 핸들 위에서도 돌아야 합니다.
+    {
+        TempDb tmp("prepared_txn");
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64 NOT NULL);").IsOk());
+        auto ins = std::move(db->Prepare("INSERT INTO t VALUES (?, ?);")).Value();
+
+        auto txn_res = db->BeginTransaction();
+        ASSERT_TRUE(txn_res.IsOk()) << txn_res.Error();
+        auto txn = std::move(txn_res).Value();
+        for (int64_t i = 0; i < 20; ++i) {
+            auto r = ins.Execute(txn, {Value{i}, Value{i * 2}});
+            ASSERT_TRUE(r.IsOk()) << r.Error();
+        }
+        ASSERT_TRUE(txn.Commit().IsOk());
+
+        auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+        EXPECT_EQ(std::get<int64_t>(cnt.Value().rows[0][0]), 20);
+
+        // 롤백도 그대로여야 합니다.
+        auto txn2 = std::move(db->BeginTransaction()).Value();
+        ASSERT_TRUE(ins.Execute(txn2, {Value{int64_t{900}}, Value{int64_t{0}}}).IsOk());
+        ASSERT_TRUE(txn2.Rollback().IsOk());
+        auto cnt2 = db->Execute("SELECT COUNT(*) FROM t;");
+        ASSERT_TRUE(cnt2.IsOk()) << cnt2.Error();
+        EXPECT_EQ(std::get<int64_t>(cnt2.Value().rows[0][0]), 20);
+        db->Close();
+    }
+
+    // 5. 스키마가 바뀌어도 낡은 계획으로 조용히 틀린 답을 내지 않아야 합니다.
+    //    이름 해석은 실행할 때마다 카탈로그를 보므로, 테이블이 사라지면 그
+    //    실행이 오류로 떨어집니다.
+    {
+        TempDb tmp("prepared_ddl");
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 PRIMARY KEY, v INT64 NOT NULL);").IsOk());
+        auto sel = std::move(db->Prepare("SELECT v FROM t WHERE id = ?;")).Value();
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (1, 11);").IsOk());
+        auto ok = sel.Execute({Value{int64_t{1}}});
+        ASSERT_TRUE(ok.IsOk()) << ok.Error();
+        EXPECT_EQ(std::get<int64_t>(ok.Value().rows[0][0]), 11);
+
+        ASSERT_TRUE(db->Execute("DROP TABLE t;").IsOk());
+        auto after = sel.Execute({Value{int64_t{1}}});
+        EXPECT_TRUE(after.IsError())
+            << "테이블이 사라졌는데 낡은 계획이 답을 냈습니다";
+        db->Close();
+    }
+
+    // 6. 데이터베이스가 먼저 사라져도 죽은 포인터를 따라가지 않아야 합니다.
+    {
+        TempDb tmp("prepared_outlives_db");
+        PreparedStatement ps;
+        {
+            auto db = Database::Open(tmp.Path()).Value();
+            ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 PRIMARY KEY);").IsOk());
+            ps = std::move(db->Prepare("SELECT COUNT(*) FROM t;")).Value();
+            EXPECT_TRUE(ps.IsValid());
+            db->Close();
+        } // db 파괴
+        EXPECT_FALSE(ps.IsValid());
+        auto r = ps.Execute();
+        EXPECT_TRUE(r.IsError()) << "파괴된 데이터베이스에 실행이 통과했습니다";
+        EXPECT_EQ(r.Code(), ErrorCode::Closed);
+    }
+
+    // 7. 같은 문장을 Prepare 로 돌린 결과가 Execute(sql, params) 와 같아야
+    //    합니다. 빠른 길이 다른 답을 내면 아무 의미가 없습니다.
+    {
+        TempDb tmp("prepared_same_answer");
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 PRIMARY KEY, grp INT64 NOT NULL, amt FLOAT64 NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("CREATE INDEX idx_t_grp ON t (grp);").IsOk());
+        auto ins = std::move(db->Prepare("INSERT INTO t VALUES (?, ?, ?);")).Value();
+        ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+        for (int64_t i = 0; i < 300; ++i) {
+            ASSERT_TRUE(ins.Execute({Value{i}, Value{(i * 7919) % 13},
+                                     Value{static_cast<double>(i) * 1.5}}).IsOk());
+        }
+        ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+        auto agg = std::move(db->Prepare(
+            "SELECT grp, COUNT(*), SUM(amt) FROM t WHERE grp >= ? GROUP BY grp ORDER BY grp;")).Value();
+        for (int64_t lo : {0, 5, 11}) {
+            auto a = agg.Execute({Value{lo}});
+            ASSERT_TRUE(a.IsOk()) << a.Error();
+            auto b = db->Execute(
+                "SELECT grp, COUNT(*), SUM(amt) FROM t WHERE grp >= ? GROUP BY grp ORDER BY grp;",
+                {Value{lo}});
+            ASSERT_TRUE(b.IsOk()) << b.Error();
+            ASSERT_EQ(a.Value().rows.size(), b.Value().rows.size()) << "lo=" << lo;
+            for (size_t r = 0; r < a.Value().rows.size(); ++r) {
+                ASSERT_EQ(a.Value().rows[r].size(), b.Value().rows[r].size());
+                for (size_t c = 0; c < a.Value().rows[r].size(); ++c) {
+                    EXPECT_EQ(a.Value().rows[r][c], b.Value().rows[r][c])
+                        << "lo=" << lo << " 행 " << r << " 열 " << c
+                        << ": 준비된 문장과 그냥 Execute 의 답이 다릅니다";
+                }
+            }
+        }
+        db->Close();
+    }
+}

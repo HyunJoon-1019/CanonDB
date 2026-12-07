@@ -1016,8 +1016,23 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
             if payload_len != 25 + 2 * data_len or offset + data_len > PAGE_SIZE:
                 raise ValueError(f"Invalid PageDelta lengths at offset {pos}")
         elif rtype == 6:  # PageInit
-            if payload_len != 25 + data_len or offset + data_len > PAGE_SIZE:
+            # 명세 3.2: 페이로드는 페이지의 앞 data_len 바이트이고 그 뒤는
+            # 전부 0x00 이다. offset 은 쓰지 않는다. 기록하는 쪽은 뒤쪽 0x00 을
+            # 최대한 잘라야 하므로, data_len > 0 이면 마지막 바이트가 0 이
+            # 아니어야 한다 (data_len == 0 은 전체가 0x00 인 페이지).
+            if payload_len != 25 + data_len or data_len > PAGE_SIZE:
                 raise ValueError(f"Invalid PageInit lengths at offset {pos}")
+            if offset != 0:
+                raise ValueError(
+                    f"PageInit at offset {pos} must leave offset unused, got {offset}"
+                )
+            if page_id == INVALID_PAGE_ID:
+                raise ValueError(f"PageInit at offset {pos} has no page_id")
+            if data_len > 0 and payload[25 + data_len - 1] == 0:
+                raise ValueError(
+                    f"PageInit at offset {pos} is not trimmed: "
+                    f"data_len={data_len} but its last byte is 0x00"
+                )
         elif rtype in (8, 9):  # BTreeLeafInsert / BTreeLeafDelete
             if payload_len != 25 + data_len:
                 raise ValueError(f"Invalid {WAL_TYPES[rtype]} lengths at offset {pos}")

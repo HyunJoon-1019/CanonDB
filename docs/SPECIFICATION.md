@@ -247,14 +247,18 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 
 - **메타 필드 크기 (`25 bytes` 고정)** + 가변 페이로드:
   - `PageDelta`: `payload_len = 25 + 2 * data_len` (범위: `25 <= payload_len <= 16,409`)
-  - `PageInit`: `payload_len = 25 + data_len` (`old_bytes` 생략, 최대 `8,217`)
+  - `PageInit`: `payload_len = 25 + data_len` (`old_bytes` 생략, `offset = 0` 미사용, `0 <= data_len <= 8192`, 최대 `8,217`)
   - `BTreeLeafInsert` / `BTreeLeafDelete`: `payload_len = 25 + data_len` (`old_bytes` 생략, `offset = 0` 미사용)
   - `SlotInsert`: `payload_len = 25 + data_len` (`old_bytes` 생략, `data_len = row_stride`, `offset` = 슬롯 인덱스)
   - `BeginTxn` / `CommitTxn` / `AbortTxn` / `Checkpoint` / `FreePage`: `data_len = 0` (`payload_len = 25`, 총 프레임 `33 bytes`)
   - `type` (`WalRecordType`): `1 = BeginTxn`, `2 = CommitTxn`, `3 = AbortTxn`, `4 = PageDelta`, `5 = Checkpoint`, `6 = PageInit`, `7 = FreePage`, `8 = BTreeLeafInsert`, `9 = BTreeLeafDelete`, `10 = SlotInsert`
   - `BeginTxn` / `CommitTxn` / `AbortTxn` / `Checkpoint`: `page_id = 0xFFFFFFFF`, `offset = 0`, `data_len = 0` (`payload_len = 25`, 총 프레임 `33 bytes`)
   - `PageDelta`: 변경 전 이미지 `old_bytes[data_len]`과 변경 후 이미지 `new_bytes[data_len]`을 모두 포함해 단일 레코드로 Redo와 Undo를 모두 지원 (`offset + data_len <= 8192`).
-  - `PageInit`: 방금 할당된 0-초기화 페이지(`LobData` 등)의 `new_bytes[8192]`만 기록해 2배 WAL 증폭을 제거하며, Undo 시 페이지를 `Free` 리스트로 반환합니다.
+  - `PageInit`: 방금 할당된 0-초기화 페이지의 내용만(`old_bytes` 없이) 기록해 2배 WAL 증폭을 제거하며, Undo 시 페이지를 `Free` 리스트로 반환합니다. 페이로드는 **페이지의 앞 `data_len` 바이트**이고, `data_len` 이후 `8192 - data_len` 바이트는 모두 `0x00` 이라는 뜻입니다 — 적용기는 8KB 버퍼를 `0x00` 으로 채운 뒤 앞 `data_len` 바이트만 올립니다. 기록하는 쪽은 **뒤쪽 `0x00` 을 최대한 잘라야** 합니다: `data_len > 0` 이면 `new_bytes[data_len - 1] != 0x00` 이고, `data_len == 0` 은 페이지 전체가 `0x00` 이라는 뜻입니다.
+
+    페이지를 새로 만드는 시점에는 8KB 대부분이 정말로 `0x00` 입니다. 힙 페이지는 헤더 `40` 바이트와 비트맵 몇 바이트, 그리고 첫 행 `row_stride` 바이트까지가 내용이고 나머지 슬롯은 전부 비어 있으며, `LobData` · 카탈로그 페이지는 헤더 뒤 `chunk_bytes` 까지만, B+Tree 새 노드는 분할 직후의 엔트리까지만 내용입니다. 잘라내도 정보가 사라지지 않는 것은 자르는 바이트가 `0x00` 이고 적용기가 그 자리를 `0x00` 으로 되돌려 놓기 때문입니다.
+
+    `data_len = 8192` 로 기록된 레코드도 같은 규칙으로 올바르게 적용됩니다(자를 `0x00` 이 없는 경우와 구별되지 않음). 다만 위의 "최대한 자른다" 요구를 지키지 않은 기록은 형식 위반이고, `tools/verify_format.py` 가 마지막 바이트를 보고 잡아냅니다.
   - `FreePage`: 프리 리스트로 반환된 `page_id`를 기록해 크래시 복구 시 프리 리스트 일관성을 보존합니다.
   - `BTreeLeafInsert`(`8`) / `BTreeLeafDelete`(`9`): **분할·병합이 없는 B+Tree 리프 삽입·삭제**를 바이트 구간이 아니라 논리 엔트리 단위로 기록합니다. 정렬된 리프 중간에 키를 끼우면 뒤쪽 엔트리가 모두 밀려 물리 델타의 변경 구간이 페이지 절반 규모가 되고, `PageDelta`는 그 구간을 전·후 이미지로 두 번 담기 때문에 `INSERT` 한 건당 로그가 수 KB씩 늘어납니다. 논리 레코드는 엔트리 하나만 담아 인덱스당 `25 + 1 + 3n + key_size + 6` bytes로 고정됩니다. (리프 분할, 내부 노드 수정, 노드 병합·회수는 그대로 `PageDelta` / `PageInit` / `FreePage`로 기록됩니다.)
 
@@ -291,7 +295,7 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 
     **멱등성**: 슬롯 점유는 집합이고 삽입은 빈 슬롯만 고르므로, 이 레코드의 LSN 시점에서 그 비트는 반드시 `0`이었습니다. 따라서 디스크 이미지에서 비트가 `1`로 보인다면 그 이미지는 이 레코드를 이미 지난 상태이고, "비트가 `1`이면 넘긴다" 가 곧 멱등성입니다. **본문은 비교하지 않습니다** — 이 레코드 뒤에 같은 슬롯의 `xmax` 를 바꾸는 `PageDelta` 가 올 수 있고 디스크 이미지가 거기까지 지났을 수 있으므로, 본문이 다르다고 손상으로 보면 안 됩니다. `alive_count` 를 비트맵에서 다시 세는 것도 같은 이유입니다 — §2.3 의 불변식이 매 시점에 성립하므로 다시 세면 늘 맞고, 어긋나 있었다면 바로잡힙니다. `BTreeLeafInsert` 와 마찬가지로 페이지 LSN 필드가 필요하지 않습니다.
 
-    `SlotInsert` 가 다루는 것은 **이미 있는 페이지의 빈 슬롯에 넣는 삽입 한 가지**입니다. 새 페이지를 붙일 때는 첫 행이 페이지 전체 이미지에 담겨 `PageInit` 하나로 기록되므로 `SlotInsert` 가 따로 나오지 않습니다. `UPDATE` / `DELETE` 가 `xmax` 를 쓰는 것, `VACUUM` 이 슬롯을 비우고 페이지를 압축하는 것, 회수된 `LobRef` 를 표시하는 것은 변경 전 이미지가 필요하므로 그대로 `PageDelta` 입니다.
+    `SlotInsert` 가 다루는 것은 **이미 있는 페이지의 빈 슬롯에 넣는 삽입 한 가지**입니다. 새 페이지를 붙일 때는 첫 행이 페이지 초기 이미지에 담겨 `PageInit` 하나로 기록되므로 `SlotInsert` 가 따로 나오지 않습니다. `UPDATE` / `DELETE` 가 `xmax` 를 쓰는 것, `VACUUM` 이 슬롯을 비우고 페이지를 압축하는 것, 회수된 `LobRef` 를 표시하는 것은 변경 전 이미지가 필요하므로 그대로 `PageDelta` 입니다.
 - **체크섬 덮는 범위 (WAL Frame `crc32`)**:
   프레임 헤더의 `crc32`는 **바로 뒤의 페이로드 전체(`lsn` 시작 바이트부터 레코드 페이로드 끝까지 `payload_len` bytes)** 를 검증합니다. 프레임 헤더 앞 4바이트(`payload_len`)는 재구동 시 타입별 길이 공식(`25 + 2*data_len` 또는 `25 + data_len`)과 범위 교차 검증으로 손상을 탐지합니다. `BTreeLeafInsert` / `BTreeLeafDelete`는 추가로 페이로드 내부 길이 정합성(`data_len == 1 + 3 * n_parts + Σ storage_bytes + 6`)까지 검사합니다. `SlotInsert`는 `data_len`을 대상 페이지 헤더의 `row_stride`와, `offset`을 `capacity`와 교차 검증합니다.
 - **참고 (데이터 페이지 내장 CRC)**: `TupleData` 및 `BTree*` 페이지 자체에는 별도 8KB 페이지 CRC가 없으며, 모든 페이지 수정이 `PageDelta` 프레임 CRC-32로 기록·검증됩니다.
@@ -350,7 +354,7 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 2. **Pass 1 — Analysis & 용량 확보**:
    - 유효 레코드를 스캔하여 `CommitTxn`이 존재하는 `committed` 트랜잭션 집합을 구성하고, `PageDelta` / `PageInit` / `BTreeLeafInsert` / `BTreeLeafDelete` / `SlotInsert`가 참조한 최대 `page_id + 1`만큼 `.cdb` 파일을 0-초기화 확장(`DiskManager::EnsurePageCapacity`)합니다.
 3. **Pass 2 — Redo (순방향 LSN)**:
-   - 모든 `PageDelta` / `PageInit` / `FreePage` 레코드를 순방향으로 재적용합니다. (`free_pages` 추적 갱신 포함) `BTreeLeafInsert` / `BTreeLeafDelete` / `SlotInsert`는 멱등 적용기로 재적용하며, 대상 페이지의 종류나 기하(`key_size`, `row_stride`, `capacity`)가 레코드와 다르면 조용히 넘기지 않고 `ErrorCode::CorruptedData`로 멈춥니다 — 넘기면 인덱스나 행이 반쯤 적용된 상태로 열립니다.
+   - 모든 `PageDelta` / `PageInit` / `FreePage` 레코드를 순방향으로 재적용합니다. `PageInit`은 디스크의 현재 이미지를 읽지 않고 8KB 버퍼를 `0x00`으로 채운 뒤 페이로드 `data_len` 바이트를 올립니다(§3.2) — 페이지를 처음부터 만드는 레코드이므로 덧칠이 아니라 통째 쓰기이고, 그래서 몇 번 다시 돌려도 결과가 같습니다. (`free_pages` 추적 갱신 포함) `BTreeLeafInsert` / `BTreeLeafDelete` / `SlotInsert`는 멱등 적용기로 재적용하며, 대상 페이지의 종류나 기하(`key_size`, `row_stride`, `capacity`)가 레코드와 다르면 조용히 넘기지 않고 `ErrorCode::CorruptedData`로 멈춥니다 — 넘기면 인덱스나 행이 반쯤 적용된 상태로 열립니다.
 4. **Pass 3 — Undo (역방향 LSN)**:
    - 전체 레코드를 역순으로 훑어 **`txn_id`가 `committed` 집합에 없는(`Uncommitted` / `Aborted`)** `PageDelta`의 `old_bytes`를 복원하고, 미커밋 `PageInit` 페이지는 프리 리스트 집합에 반환합니다. 미커밋 `BTreeLeafInsert` / `BTreeLeafDelete`는 역연산(삽입이었으면 삭제, 삭제였으면 삽입)으로 되돌리고, 미커밋 `SlotInsert`는 점유 비트를 내리고 슬롯 본문을 `0x00`으로 채워 되돌립니다(§3.2). 이후 `DiskManager::RebuildFreeList`로 `free_page_head` 체인을 디스크에 재구성합니다.
 5. **동기화 및 새 세션 시작**:
