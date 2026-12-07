@@ -4183,3 +4183,63 @@ TEST(CanonRowEstimateTest, TieBetweenSameShapeIndexesGoesToTheSelectiveOne) {
     ASSERT_EQ(one.Value().rows.size(), 1u);
     EXPECT_EQ(FormatValue(one.Value().rows[0][0]), "17");
 }
+
+
+// 범위·비유일 후보는 표의 행수를 **진짜로 물어야** 하므로 훑기를 없앨 수 없고,
+// 대신 같은 값을 두 번 세지 않게 캐시했습니다. 200행 범위 스캔 한 번이 페이지를
+// 242회 고정했고 그중 39회(힙 페이지 수만큼)가 이 훑기였습니다 -> 203회.
+//
+// 절대 횟수로 걸면 무관한 변경에 깨지므로, **캐시가 살아 있는지와 무효화가
+// 되는지** 를 함께 봅니다: 연달아 같은 질의를 돌리면 훑지 않고, 행 수를 바꾸는
+// 문장이 지나간 직후 한 번만 다시 훑습니다. 캐시가 없으면 매번 훑으므로 그
+// "다시 훑은 만큼" 의 차이가 0 이 되어 아래 검사가 실패합니다.
+TEST(CanonRowEstimateTest, RangeScanCountsTheHeapChainOnceUntilRowsChange) {
+    TempDb tmp("estcache");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, pad CHAR(120) NOT NULL);").IsOk());
+    const std::string pad(120, 'x');
+    for (int i = 0; i < 2000; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{static_cast<int64_t>(i)}, Value{pad}}).IsOk());
+    }
+
+    auto pages = DatabaseInspector::InspectPages(*db);
+    ASSERT_TRUE(pages.IsOk()) << pages.Error();
+    uint64_t tuple_pages = 0;
+    for (const auto& pg : pages.Value()) {
+        if (pg.page_type_name == "TupleData") ++tuple_pages;
+    }
+    ASSERT_GE(tuple_pages, 20u) << "힙이 한 페이지에 다 들어가면 이 테스트는 아무것도 재지 않습니다";
+
+    const char* kRange = "SELECT pad FROM t WHERE id BETWEEN 100 AND 299;";
+    auto pins_of = [&](const char* sql) -> uint64_t {
+        const uint64_t before = db->Stats().buffer_hits + db->Stats().buffer_misses;
+        auto r = db->Execute(sql);
+        EXPECT_TRUE(r.IsOk()) << r.Error();
+        return db->Stats().buffer_hits + db->Stats().buffer_misses - before;
+    };
+
+    (void)pins_of(kRange);                 // 트리 경로를 버퍼에 올려 둡니다
+    const uint64_t p2 = pins_of(kRange);
+    const uint64_t p3 = pins_of(kRange);
+    EXPECT_LE(p3, p2 + 2) << "연달아 돈 같은 질의가 " << p3 << " vs " << p2
+                          << " 회 고정했습니다 — 어림값을 매번 다시 세고 있습니다";
+
+    // 행 수를 바꾸는 문장. 결과 구간(100..299) 밖이라 스캔 자체의 일은 그대로입니다.
+    ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                            {Value{int64_t{900000}}, Value{pad}}).IsOk());
+
+    const uint64_t p4 = pins_of(kRange);
+    EXPECT_GE(p4, p2 + tuple_pages - 2)
+        << "무효화 직후 질의가 " << p4 << "회 고정했습니다 (캐시 적중 때 " << p2
+        << "회, 힙 페이지 " << tuple_pages << "장) — 둘 중 하나입니다: 캐시가 "
+           "아예 안 걸려 매번 훑고 있거나, 걸렸는데 무효화가 안 되고 있습니다";
+
+    const uint64_t p5 = pins_of(kRange);
+    EXPECT_LE(p5, p2 + 2) << "무효화 뒤 한 번 센 다음 다시 캐시에 걸려야 합니다 (" << p5
+                          << " vs " << p2 << ")";
+}
