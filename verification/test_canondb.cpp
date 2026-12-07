@@ -4079,3 +4079,107 @@ TEST(CanonPageImageTest, RecoveryRepairsATornPageFromItsLoggedImage) {
             << "고쳐 놓은 페이지의 체크섬이 안 맞습니다";
     }
 }
+
+// ---------------------------------------------------------------------------
+// 행수 어림값 — 쓰지도 않을 값을 위해 힙을 훑지 않는다
+//
+// `EstimateCandidateRows` 는 맨 윗줄에서 `EstimateTableRows()` 를 무조건 불렀고,
+// 그 함수는 `stats.valid`(`VACUUM` 만 켭니다)가 꺼져 있으면 힙 페이지 체인을
+// 끝까지 훑습니다. 유일 인덱스 포인트 조회는 답이 늘 1 이라 그 값을 쓰지도
+// 않습니다 — 가장 흔한 질의 모양이 표 크기에 비례하는 일을 하고 버린 셈입니다.
+// 버퍼 고정 횟수(hits + misses)는 흔들리지 않는 숫자라 이걸로 잽니다.
+// ---------------------------------------------------------------------------
+
+TEST(CanonRowEstimateTest, UniquePointLookupDoesNotWalkTheHeapChain) {
+    TempDb tmp("estwalk");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, pad CHAR(120) NOT NULL);").IsOk());
+
+    // 힙 체인이 확실히 여러 페이지에 걸치도록 넉넉히 넣습니다.
+    const std::string pad(120, 'x');
+    for (int i = 0; i < 2000; ++i) {
+        auto ins = db->Execute("INSERT INTO t VALUES (?, ?);",
+                               {Value{static_cast<int64_t>(i)}, Value{pad}});
+        ASSERT_TRUE(ins.IsOk()) << ins.Error();
+    }
+    // `VACUUM` 은 부르지 않습니다 — 불러 버리면 `stats.valid` 가 켜져서 애초에
+    // 훑지 않게 되고, 이 테스트가 재려는 자리가 사라집니다.
+
+    // 체인 길이를 세 둡니다. 어림값이 헛돌면 포인트 조회의 고정 횟수가 이 수에
+    // 비례해 늘어납니다.
+    auto pages = DatabaseInspector::InspectPages(*db);
+    ASSERT_TRUE(pages.IsOk()) << pages.Error();
+    size_t tuple_pages = 0;
+    for (const auto& p : pages.Value()) {
+        if (p.page_type_name == "TupleData") ++tuple_pages;
+    }
+    ASSERT_GE(tuple_pages, 20u) << "힙이 한 페이지에 다 들어가면 이 테스트는 아무것도 재지 않습니다";
+
+    // 첫 조회로 B+Tree 경로를 버퍼에 올려 둡니다(그 비용은 재려는 대상이 아닙니다).
+    ASSERT_TRUE(db->Execute("SELECT pad FROM t WHERE id = 1234;").IsOk());
+
+    const uint64_t before = db->Stats().buffer_hits + db->Stats().buffer_misses;
+    auto one = db->Execute("SELECT pad FROM t WHERE id = 1234;");
+    ASSERT_TRUE(one.IsOk()) << one.Error();
+    ASSERT_EQ(one.Value().rows.size(), 1u);
+    const uint64_t after = db->Stats().buffer_hits + db->Stats().buffer_misses;
+    const uint64_t fetched = after - before;
+
+    // 유일 포인트 조회가 만져야 하는 페이지는 트리 높이 + 힙 한 장 정도입니다.
+    // 체인을 훑던 코드에서는 여기에 tuple_pages 가 그대로 더해집니다.
+    EXPECT_LT(fetched, 12u)
+        << "포인트 조회가 페이지를 " << fetched << "번 고정했습니다 (힙 페이지 "
+        << tuple_pages << "장) — 쓰지 않는 행수 어림값 때문에 체인을 훑고 있습니다";
+    EXPECT_LT(fetched, tuple_pages)
+        << "고정 횟수가 힙 페이지 수만큼 됩니다 — 체인 훑기가 살아 있습니다";
+
+    // 어림값 자체는 여전히 1 로 나와야 합니다(지연 계산이 값을 바꾸면 안 됩니다).
+    auto ex = db->Execute("EXPLAIN SELECT pad FROM t WHERE id = 1234;");
+    ASSERT_TRUE(ex.IsOk()) << ex.Error();
+    std::string plan;
+    for (const auto& r : ex.Value().rows) plan += FormatValue(r[0]) + "\n";
+    EXPECT_NE(plan.find("est_rows=1)"), std::string::npos) << plan;
+}
+
+// 모양 점수가 같을 때 예전에는 카탈로그 등록 순서가 인덱스를 골랐습니다.
+// 어림값은 고른 **뒤에** 계산했으므로 선택에 끼어들 수 없었습니다.
+TEST(CanonRowEstimateTest, TieBetweenSameShapeIndexesGoesToTheSelectiveOne) {
+    TempDb tmp("esttie");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, x INT64 NOT NULL);").IsOk());
+    for (int i = 0; i < 400; ++i) {
+        auto ins = db->Execute("INSERT INTO t VALUES (?, ?);",
+                               {Value{static_cast<int64_t>(i)}, Value{static_cast<int64_t>(i)}});
+        ASSERT_TRUE(ins.IsOk()) << ins.Error();
+    }
+
+    // 같은 열에 비유일 인덱스를 **먼저**, 유일 인덱스를 나중에 만듭니다.
+    // `x = ?` 에 대해 두 후보의 모양 점수는 똑같이 10100 입니다.
+    ASSERT_TRUE(db->Execute("CREATE INDEX idx_x_dup ON t (x);").IsOk());
+    auto uq = db->Execute("CREATE UNIQUE INDEX uq_x ON t (x);");
+    ASSERT_TRUE(uq.IsOk()) << uq.Error();
+
+    auto ex = db->Execute("EXPLAIN SELECT id FROM t WHERE x = ?;",
+                          {Value{static_cast<int64_t>(17)}});
+    ASSERT_TRUE(ex.IsOk()) << ex.Error();
+    std::string plan;
+    for (const auto& r : ex.Value().rows) plan += FormatValue(r[0]) + "\n";
+
+    EXPECT_NE(plan.find("index=uq_x"), std::string::npos)
+        << "동점을 등록 순서로 끊어 비유일 인덱스를 골랐습니다:\n" << plan;
+    EXPECT_NE(plan.find("est_rows=1)"), std::string::npos) << plan;
+
+    // 고른 인덱스로도 답은 같아야 합니다.
+    auto one = db->Execute("SELECT id FROM t WHERE x = ?;", {Value{static_cast<int64_t>(17)}});
+    ASSERT_TRUE(one.IsOk()) << one.Error();
+    ASSERT_EQ(one.Value().rows.size(), 1u);
+    EXPECT_EQ(FormatValue(one.Value().rows[0][0]), "17");
+}

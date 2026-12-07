@@ -60,6 +60,9 @@ int main(int argc, char** argv) {
         {"lob_chain", {2, 4, 6}},
         {"page_free", {2, 5, 10}},
         {"checkpoint", {2, 4}},
+        // `torn_page` 에서 fault_at 은 WAL 레코드 순번이 아니라 **디스크에 닿을
+        // 바이트 수** 입니다. 섹터 한 장 · 4분의 1 · 반 — 세 자리에서 찢어 봅니다.
+        {"torn_page", {512, 2048, 4096}},
     };
 
     const auto base_dir = std::filesystem::temp_directory_path() / "canon_crash_suite";
@@ -90,6 +93,30 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 auto db = std::move(db_res).Value();
+                if (sp.scenario == "torn_page") {
+                    // COUNT(*) 만으로는 모자랍니다. 찢긴 페이지를 복구가
+                    // `PageImage` 로 되돌리고 그 위에 커밋된 UPDATE 를 다시
+                    // 올렸는지 봐야 합니다 — 되돌리기만 하고 멈추면 여기서
+                    // 'A' 가 남습니다.
+                    auto all = db->Execute("SELECT id, pad FROM tp;");
+                    if (all.IsError()) {
+                        std::cerr << "FAIL: torn_page SELECT after recovery: " << all.Error() << std::endl;
+                        return 1;
+                    }
+                    if (all.Value().rows.size() != 300u) {
+                        std::cerr << "FAIL: torn_page row count " << all.Value().rows.size()
+                                  << " != 300 (tear=" << fat << ")" << std::endl;
+                        return 1;
+                    }
+                    for (const auto& row : all.Value().rows) {
+                        const std::string pad = FormatValue(row[1]);
+                        if (pad.empty() || pad[0] != 'B') {
+                            std::cerr << "FAIL: torn_page row id=" << FormatValue(row[0])
+                                      << " still holds pre-UPDATE bytes (tear=" << fat << ")" << std::endl;
+                            return 1;
+                        }
+                    }
+                }
                 for (const auto& tname : db->TableNames()) {
                     auto q = db->Execute("SELECT COUNT(*) FROM " + tname + ";");
                     if (q.IsError()) {
@@ -114,6 +141,6 @@ int main(int argc, char** argv) {
 
     std::filesystem::remove_all(base_dir, ec);
     std::cout << "CRASH INJECTION SUITE PASSED (" << total_crashes_verified
-              << " crash points verified across 5 scenarios & 5 invariants)\n";
+              << " crash points verified across 6 scenarios & 5 invariants)\n";
     return 0;
 }
