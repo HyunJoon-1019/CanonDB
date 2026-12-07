@@ -4,6 +4,7 @@
 #include "canondb/detail/disk_manager.hpp"
 #include "canondb/detail/wal.hpp"
 #include "canondb/detail/crc32.hpp"
+#include "canondb/detail/page.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3679,5 +3680,145 @@ TEST(CanonBTreeSplitWalTest, SplitWritesNoNodeTwiceInOneFrame) {
         << widest_what << " 가 " << widest << " B 구간을 가리킵니다 — "
         << "노드 하나의 절반(" << half_node << " B)을 넘습니다. 분할이 "
         << "노드를 통째로 적고 있습니다";
+    db->Close();
+}
+
+// ---------------------------------------------------------------------------
+// 찢긴 데이터 페이지 (torn write)
+//
+// 디스크는 512B·4KB 섹터 단위로만 원자적으로 쓰는데 CanonDB 의 페이지는 8KB
+// 입니다. 그래서 페이지를 내려쓰는 중에 전원이 나가면 **앞 4KB 는 새 이미지,
+// 뒤 4KB 는 옛 이미지** 인 페이지가 디스크에 남습니다. 체크포인트가 그 페이지를
+// 내려쓰고 WAL 을 잘라낸 뒤라면 되돌릴 기록조차 없습니다.
+//
+// 기존 크래시 주입 하네스는 이 상황을 **만들 수 없습니다.**
+// `WalManager::MaybeInjectFaultLocked` 이 `FlushLocked` 를 먼저 하고 `_Exit`
+// 하므로 디스크의 WAL 은 언제나 프레임 경계에서 끝나는 깨끗한 접두사이고 데이터
+// 페이지는 멀쩡합니다. 시나리오 5개 × 지점 15개가 모두 "얌전하게 죽은 경우"
+// 한 가지를 돌고 있습니다. 그래서 이 테스트는 크래시를 쓰지 않고 바이트를
+// 직접 되돌려 그 상황을 만듭니다.
+//
+// **이 테스트는 지금 동작을 그대로 못 박아 두는 것입니다(characterization).**
+// 명세 5.4 가 적어 둔 대로 `TupleData` · `BTree*` 페이지에는 8KB 페이지 CRC 가
+// 없고 무결성이 WAL 프레임 CRC 에 걸려 있습니다. 프레임 CRC 는 "내가 적어 둔
+// 기록이 온전한가" 를 보증하지 "그 기록을 적용받는 페이지가 온전한가" 는 말해
+// 주지 않습니다. 그 결과가 아래에서 보는 것입니다 — 엔진은 아무 말도 하지 않고
+// 열리고, 행 수도 맞고, **커밋된 UPDATE 가 일부 행에서 되돌아가 있습니다.**
+//
+// 페이지 체크섬(또는 다른 탐지 수단)을 넣기로 하면 **이 테스트는 뒤집어야
+// 합니다** — 그때는 `Open` 이나 조회가 손상을 알려야 하고, 아래 기대값은 틀린
+// 것이 됩니다. 일부러 이렇게 남깁니다: 고치기 전까지 "지금 이렇다" 를 코드가
+// 들고 있게 하려고요.
+//
+// 참고로 명세만 읽고 쓴 독립 검증기(`tools/verify_format.py`)는 이것을 **잡습니다**
+// — 살아 있는 튜플마다 대응하는 인덱스 엔트리가 있어야 한다는 교차 불변식에
+// 걸립니다(`Missing index entry ... in index __pk_t_id`). 즉 탐지 능력은 있지만
+// 엔진 바깥, 오프라인에만 있습니다. 런타임에는 아무것도 없습니다.
+namespace {
+
+std::vector<uint8_t> TornReadPage(const std::filesystem::path& p, uint32_t page_id) {
+    std::ifstream f(p, std::ios::binary);
+    f.seekg(static_cast<std::streamoff>(page_id) * 8192);
+    std::vector<uint8_t> buf(8192, 0);
+    f.read(reinterpret_cast<char*>(buf.data()), 8192);
+    return buf;
+}
+
+// 뒤 4KB 만 옛 이미지로 되돌립니다 = 앞 섹터만 새로 쓰이고 전원이 나간 꼴.
+void TornWriteBackHalf(const std::filesystem::path& p, uint32_t page_id,
+                       const std::vector<uint8_t>& old_image) {
+    std::ofstream f(p, std::ios::binary | std::ios::in);
+    f.seekp(static_cast<std::streamoff>(page_id) * 8192 + 4096);
+    f.write(reinterpret_cast<const char*>(old_image.data() + 4096), 4096);
+}
+
+uint32_t TornFindFirstTupleDataPage(const std::filesystem::path& p) {
+    const auto sz = std::filesystem::file_size(p);
+    const uint32_t npages = static_cast<uint32_t>(sz / 8192);
+    for (uint32_t i = 1; i < npages; ++i) {
+        auto pg = TornReadPage(p, i);
+        if (pg[0] == static_cast<uint8_t>(detail::PageType::TupleData)) return i;
+    }
+    return kInvalidPageId;
+}
+
+} // namespace
+
+TEST(CanonTornPageTest, EngineDoesNotNoticeAHalfWrittenDataPage) {
+    TempDb tmp("torn_page");
+    constexpr int kRows = 300;
+
+    // 1. 넣고 체크포인트 — 페이지가 .cdb 로 내려가고 WAL 이 잘립니다. 이제 이
+    //    페이지를 고쳐 줄 기록은 로그에 남아 있지 않습니다.
+    {
+        auto opened = Database::Open(tmp.Path().string());
+        ASSERT_TRUE(opened.IsOk()) << opened.Error();
+        auto db = std::move(opened).Value();
+        ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 PRIMARY KEY, pad CHAR(64) NOT NULL)").IsOk());
+        auto begun = db->BeginTransaction();
+        ASSERT_TRUE(begun.IsOk());
+        auto txn = std::move(begun).Value();
+        for (int i = 1; i <= kRows; ++i) {
+            const std::vector<Value> ps{int64_t{i}, std::string("AAAA-") + std::to_string(i)};
+            ASSERT_TRUE(db->Execute(txn, "INSERT INTO t VALUES (?, ?)", ps).IsOk());
+        }
+        ASSERT_TRUE(txn.Commit().IsOk());
+        ASSERT_TRUE(db->Checkpoint().IsOk());
+        db->Close();
+    }
+
+    const uint32_t pid = TornFindFirstTupleDataPage(tmp.Path());
+    ASSERT_NE(pid, kInvalidPageId) << "TupleData 페이지를 못 찾았습니다";
+    const std::vector<uint8_t> old_image = TornReadPage(tmp.Path(), pid);
+
+    // 2. 같은 페이지를 고치고 다시 체크포인트 — 디스크에는 새 이미지만 남습니다.
+    {
+        auto opened = Database::Open(tmp.Path().string());
+        ASSERT_TRUE(opened.IsOk()) << opened.Error();
+        auto db = std::move(opened).Value();
+        const std::vector<Value> ps{std::string("BBBBBBBB")};
+        ASSERT_TRUE(db->Execute("UPDATE t SET pad = ?", ps).IsOk());
+        ASSERT_TRUE(db->Checkpoint().IsOk());
+        db->Close();
+    }
+
+    // 실험이 성립하려면 뒤 4KB 가 실제로 달라져 있어야 합니다. 같으면 찢어도
+    // 바뀌는 것이 없어 아무것도 재지 못합니다 — 상한만 걸어 둔 테스트가 장식이
+    // 되는 것과 같은 자리입니다.
+    const std::vector<uint8_t> new_image = TornReadPage(tmp.Path(), pid);
+    ASSERT_FALSE(std::equal(old_image.begin() + 4096, old_image.end(), new_image.begin() + 4096))
+        << "페이지 " << pid << " 의 뒤 4KB 가 그대로입니다";
+
+    // 3. 찢습니다: 앞 4KB 는 새 이미지, 뒤 4KB 는 옛 이미지.
+    TornWriteBackHalf(tmp.Path(), pid, old_image);
+
+    // 4. 엔진은 아무것도 알아채지 못합니다. WAL 은 잘려 있어 복구가 고칠 것도
+    //    없는데, 열리고 행 수까지 맞습니다.
+    auto reopened = Database::Open(tmp.Path().string());
+    ASSERT_TRUE(reopened.IsOk())
+        << "Open 이 손상을 알아챘습니다 — 탐지 수단이 생겼다면 이 테스트를 뒤집어야 합니다: "
+        << reopened.Error();
+    auto db = std::move(reopened).Value();
+
+    auto cnt = db->Execute("SELECT COUNT(*) FROM t");
+    ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+    EXPECT_EQ(FormatValue(cnt.Value().rows[0][0]), std::to_string(kRows))
+        << "행 수는 멀쩡해 보입니다 — 그래서 개수 검사로는 이 손상을 못 잡습니다";
+
+    // 그런데 커밋된 UPDATE 가 일부 행에서 되돌아가 있습니다.
+    auto all = db->Execute("SELECT id, pad FROM t ORDER BY id");
+    ASSERT_TRUE(all.IsOk()) << all.Error();
+    size_t stale = 0, fresh = 0;
+    for (const auto& r : all.Value().rows) {
+        const std::string pad = FormatValue(r[1]);
+        if (pad.rfind("BBBB", 0) == 0) ++fresh;
+        else if (pad.rfind("AAAA", 0) == 0) ++stale;
+    }
+    std::cout << "[torn-page] 페이지 " << pid << " 를 반만 되돌린 뒤: 행 "
+              << all.Value().rows.size() << "개 중 새 값 " << fresh
+              << ", 커밋 전 값으로 되살아난 것 " << stale << "\n";
+    EXPECT_GT(stale, 0u)
+        << "찢긴 페이지인데 되살아난 행이 없습니다 — 실험이 성립하지 않았습니다";
+    EXPECT_GT(fresh, 0u) << "앞 4KB 는 새 이미지로 남아 있어야 합니다";
     db->Close();
 }

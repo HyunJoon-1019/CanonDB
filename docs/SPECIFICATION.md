@@ -122,7 +122,7 @@ C++ 구조체 자연 정렬(8바이트 정렬) 기준 **`sizeof(FileHeaderPage) 
 | `+0` | 1B | `page_type` | `uint8_t` | `3` (`PageType::TupleData`) |
 | `+1` | 3B | `reserved0` | `uint8_t[3]` | `0` |
 | `+4` | 4B | `table_id` | `uint32_t` | 소유 테이블 ID |
-| `+8` | 8B | `page_lsn` | `uint64_t` | 페이지 LSN 필드 (현재 WAL 델타는 LSN 시퀀스 별도 추적) |
+| `+8` | 8B | `page_lsn` | `uint64_t` | **예약 필드. 항상 `0` 입니다** — 직렬화·역직렬화는 되지만 값이 쓰이지도, 읽혀 판단에 쓰이지도 않습니다. 이 형식의 복구는 페이지 LSN 없이 성립합니다(§5.3). 자리만 잡아 둔 것이므로, 뒷날 페이지 LSN 이 필요해지면 **포맷을 넓히지 않고** 쓸 수 있습니다 |
 | `+16` | 4B | `page_id` | `uint32_t` | 자기 페이지 ID |
 | `+20` | 4B | `next_page_id` | `uint32_t` | 테이블 내 다음 데이터 페이지 (`0xFFFFFFFF` = 끝) |
 | `+24` | 4B | `prev_page_id` | `uint32_t` | 테이블 내 이전 데이터 페이지 (`0xFFFFFFFF` = 처음) |
@@ -321,7 +321,15 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
     `SlotInsert` 가 다루는 것은 **이미 있는 페이지의 빈 슬롯에 넣는 삽입 한 가지**입니다. 새 페이지를 붙일 때는 첫 행이 페이지 초기 이미지에 담겨 `PageInit` 하나로 기록되므로 `SlotInsert` 가 따로 나오지 않습니다. `UPDATE` / `DELETE` 가 `xmax` 를 쓰는 것, `VACUUM` 이 슬롯을 비우고 페이지를 압축하는 것, 회수된 `LobRef` 를 표시하는 것은 변경 전 이미지가 필요하므로 그대로 `PageDelta` 입니다.
 - **체크섬 덮는 범위 (WAL Frame `crc32`)**:
   프레임 헤더의 `crc32`는 **바로 뒤의 페이로드 전체(`type_flags` 바이트부터 레코드 페이로드 끝까지 `payload_len` bytes)** 를 검증합니다. 프레임 헤더 앞 4바이트(`payload_len`)는 재구동 시 타입별 길이 공식(`meta_len + 2*data_len` 또는 `meta_len + data_len`)과 범위 교차 검증으로 손상을 탐지합니다. `meta_len` 은 페이로드의 첫 바이트인 `type_flags` 에서 계산하므로, 길이를 교차 검증하려면 그 한 바이트를 먼저 읽어야 합니다. `BTreeLeafInsert` / `BTreeLeafDelete`는 추가로 페이로드 내부 길이 정합성(`data_len == 1 + 3 * n_parts + Σ storage_bytes + 6`)까지 검사합니다. `SlotInsert`는 `data_len`을 대상 페이지 헤더의 `row_stride`와, `offset`을 `capacity`와 교차 검증합니다.
-- **참고 (데이터 페이지 내장 CRC)**: `TupleData` 및 `BTree*` 페이지 자체에는 별도 8KB 페이지 CRC가 없으며, 모든 페이지 수정이 `PageDelta` 프레임 CRC-32로 기록·검증됩니다.
+- **데이터 페이지 내장 CRC가 없다는 것의 뜻**: `TupleData` 및 `BTree*` 페이지 자체에는 별도 8KB 페이지 CRC가 없으며, 모든 페이지 수정이 WAL 프레임 CRC-32로 기록·검증됩니다. **프레임 CRC 는 "기록이 온전한가" 를 보증하지, "그 기록을 적용받는 페이지가 온전한가" 는 말해 주지 않습니다.**
+
+  디스크는 512B·4KB 섹터 단위로만 원자적으로 쓰는데 페이지는 8KB 이므로, 페이지를 내려쓰는 중에 전원이 나가면 **앞 4KB 는 새 이미지, 뒤 4KB 는 옛 이미지** 인 페이지가 남습니다(torn write). 체크포인트가 그 페이지를 내려쓰고 WAL 을 잘라낸 뒤라면 되돌릴 기록도 없습니다. 이 상태에서 **엔진은 아무것도 알아채지 못합니다** — 파일은 열리고, `COUNT(*)` 도 맞고, 커밋된 `UPDATE` 가 일부 행에서 되돌아간 채 조회됩니다. 300행 중 41행이 커밋 전 값으로 되살아나는 것을 재현해 두었습니다(`CanonTornPageTest`).
+
+  탐지 능력이 아예 없는 것은 아니지만 **엔진 바깥, 오프라인에만** 있습니다. 독립 검증기(`tools/verify_format.py`)는 "살아 있는 튜플마다 대응하는 인덱스 엔트리가 있어야 한다" 는 교차 불변식에 걸려 이것을 잡아냅니다(`Missing index entry ... in index __pk_t_id`). 런타임 경로에는 그에 해당하는 검사가 없습니다.
+
+  또한 기존 크래시 주입 하네스는 이 종류의 손상을 **만들 수 없습니다** — `WalManager::MaybeInjectFaultLocked` 이 `FlushLocked` 를 먼저 하고 `_Exit` 하므로 디스크의 WAL 은 언제나 프레임 경계에서 끝나는 깨끗한 접두사이고 데이터 페이지는 멀쩡합니다. 그래서 `CanonTornPageTest` 는 크래시를 쓰지 않고 바이트를 직접 되돌립니다.
+
+  **이것은 아직 고치지 않았고, 지금 동작을 테스트로 못 박아 둔 상태입니다.** 탐지 수단(페이지 체크섬 등)을 넣기로 하면 `CanonTornPageTest` 의 기대값은 뒤집어야 합니다. 함께 기록해 둘 것 하나 — WAL 을 좁히는 작업이 이 자리의 우연한 완충을 얇게 만들었습니다. 리프 삽입이 페이지 절반을 전·후 이미지로 적던 때는 Redo 가 그 구간을 통째로 덮어쓰면서 그 안의 찢긴 바이트를 메워 주는 일이 있었지만, 지금은 논리 레코드가 수십 바이트만 싣습니다. 보장이었던 적은 없고 체크포인트 이후 레코드에만 걸리는 우연이었으나, 잃은 것은 사실이므로 적어 둡니다.
 
 ---
 
