@@ -49,5 +49,5 @@ Snapshot visibility (`TxnManager::IsVisible`):
 
 Crash recovery (`Database::Open` -> `RecoverFromWal`):
 1. **Analysis**: Identifies committed vs uncommitted/aborted `txn_id`s and truncates any partial/CRC-corrupted WAL tail.
-2. **Redo**: Replays all logged `PageDelta` records forward in LSN order.
-3. **Undo**: Walks uncommitted `PageDelta` records in reverse LSN order and restores `old_bytes`.
+2. **Redo**: Replays all logged physical records (`PageDelta`, `PageZeroFill`, `PageInit`) forward in LSN order, and re-applies the logical ones (`SlotInsert`, `BTreeLeafInsert`/`Delete`) through idempotent appliers.
+3. **Undo**: Walks uncommitted records in reverse LSN order, restoring `old_bytes` for `PageDelta` and `PageZeroFill`, and inverting the logical ones.
