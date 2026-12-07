@@ -285,20 +285,38 @@ TEST(CanonRecoveryTest, AriesWalRecoveryUndoesUncommittedAndSurvivesCorruptTail)
         // Read page 1+ or tuple page to craft realistic PageDelta on existing header/page?
         // Even simpler: update FileHeaderPage reserved/next_txn_id or tuple slot in WAL!
         // Let's craft a committed PageDelta + an uncommitted PageDelta on an existing page and append garbage tail!
+        // 바이트 단위 PageDelta 가 redo·undo 되는지만 보려는 것이므로, 페이지
+        // 안에서 **엔진이 뜻을 두지 않는 자리** 를 골라 찔러야 합니다. 전에는
+        // `+36`/`+37` 을 썼는데 `+36` 은 이제 `TupleData` 페이지의 체크섬
+        // 자리입니다(`kTupleDataChecksumOffset`) — 거기 적어 둔 바이트는 내려쓸
+        // 때 CRC 로 덮이고 읽을 때 `0` 으로 되돌려집니다. 그래서
+        // `TuplePageHeader::reserved0`(`+1..3`)으로 옮깁니다. 이쪽은 직렬화·
+        // 역직렬화가 값을 그대로 왕복시키고 아무도 쓰지 않습니다.
+        //
+        // 대상도 "마지막 페이지" 가 아니라 **TupleData 페이지** 로 분명히
+        // 고릅니다. 마지막 페이지가 B+Tree 노드면 `+1` 은 `is_leaf` 라서 찔러선
+        // 안 되는 자리입니다.
         std::vector<uint8_t> page_buf(kPageSize, 0);
-        const uint32_t target_pid = dm.PageCount() - 1;
-        ASSERT_TRUE(dm.ReadPage(target_pid, page_buf.data()).IsOk());
-        const uint8_t old_b0 = page_buf[36];
+        uint32_t target_pid = kInvalidPageId;
+        for (uint32_t pid = dm.PageCount(); pid-- > 1;) {
+            if (dm.ReadPage(pid, page_buf.data()).IsError()) continue;
+            if (page_buf[0] == static_cast<uint8_t>(detail::PageType::TupleData)) {
+                target_pid = pid;
+                break;
+            }
+        }
+        ASSERT_NE(target_pid, kInvalidPageId) << "TupleData 페이지를 못 찾았습니다";
+        const uint8_t old_b0 = page_buf[1];
         const uint8_t new_b0_committed = 0x5Au;
-        const uint8_t old_b1 = page_buf[37];
+        const uint8_t old_b1 = page_buf[2];
         const uint8_t loser_b1 = 0xAAu;
 
         ASSERT_TRUE(wal.LogBegin(tx_committed).IsOk());
-        ASSERT_TRUE(wal.LogPageDelta(tx_committed, target_pid, 36, &old_b0, &new_b0_committed, 1).IsOk());
+        ASSERT_TRUE(wal.LogPageDelta(tx_committed, target_pid, 1, &old_b0, &new_b0_committed, 1).IsOk());
         ASSERT_TRUE(wal.LogCommit(tx_committed, true).IsOk());
 
         ASSERT_TRUE(wal.LogBegin(tx_loser).IsOk());
-        ASSERT_TRUE(wal.LogPageDelta(tx_loser, target_pid, 37, &old_b1, &loser_b1, 1).IsOk());
+        ASSERT_TRUE(wal.LogPageDelta(tx_loser, target_pid, 2, &old_b1, &loser_b1, 1).IsOk());
         ASSERT_TRUE(wal.Flush(true).IsOk());
         wal.Close();
         dm.Close();
@@ -321,8 +339,8 @@ TEST(CanonRecoveryTest, AriesWalRecoveryUndoesUncommittedAndSurvivesCorruptTail)
         auto dm2 = detail::DiskManager::Open(tmp.Path()).Value();
         std::vector<uint8_t> after_buf(kPageSize, 0);
         ASSERT_TRUE(dm2.ReadPage(target_pid, after_buf.data()).IsOk());
-        EXPECT_EQ(after_buf[36], new_b0_committed);
-        EXPECT_EQ(after_buf[37], old_b1);
+        EXPECT_EQ(after_buf[1], new_b0_committed);
+        EXPECT_EQ(after_buf[2], old_b1);
     }
 }
 
@@ -3698,22 +3716,21 @@ TEST(CanonBTreeSplitWalTest, SplitWritesNoNodeTwiceInOneFrame) {
 // 한 가지를 돌고 있습니다. 그래서 이 테스트는 크래시를 쓰지 않고 바이트를
 // 직접 되돌려 그 상황을 만듭니다.
 //
-// **이 테스트는 지금 동작을 그대로 못 박아 두는 것입니다(characterization).**
-// 명세 5.4 가 적어 둔 대로 `TupleData` · `BTree*` 페이지에는 8KB 페이지 CRC 가
-// 없고 무결성이 WAL 프레임 CRC 에 걸려 있습니다. 프레임 CRC 는 "내가 적어 둔
-// 기록이 온전한가" 를 보증하지 "그 기록을 적용받는 페이지가 온전한가" 는 말해
-// 주지 않습니다. 그 결과가 아래에서 보는 것입니다 — 엔진은 아무 말도 하지 않고
-// 열리고, 행 수도 맞고, **커밋된 UPDATE 가 일부 행에서 되돌아가 있습니다.**
+// 전에는 이 자리에서 엔진이 **아무 말도 하지 않았습니다** — 파일이 열리고,
+// `COUNT(*)` 도 맞고, 커밋된 `UPDATE` 가 300행 중 41행에서 되돌아간 채 조회됐습니다.
+// 조용한 데이터 손상입니다. WAL 프레임 CRC 는 "내가 적어 둔 기록이 온전한가" 를
+// 보증하지 "그 기록을 적용받는 페이지가 온전한가" 는 말해 주지 않으니, 그것만으로는
+// 잡을 수가 없었습니다.
 //
-// 페이지 체크섬(또는 다른 탐지 수단)을 넣기로 하면 **이 테스트는 뒤집어야
-// 합니다** — 그때는 `Open` 이나 조회가 손상을 알려야 하고, 아래 기대값은 틀린
-// 것이 됩니다. 일부러 이렇게 남깁니다: 고치기 전까지 "지금 이렇다" 를 코드가
-// 들고 있게 하려고요.
+// 지금은 페이지 체크섬이 잡습니다(포맷 버전 3). `DiskManager::WritePage` 가
+// 내려쓸 때 8KB 전체의 CRC-32 를 전에 쓰이지 않던 예약 4바이트에 찍고,
+// `ReadPage` 가 읽을 때 검사합니다. 그래서 **조용한 오답이 분명한 실패로**
+// 바뀝니다.
 //
-// 참고로 명세만 읽고 쓴 독립 검증기(`tools/verify_format.py`)는 이것을 **잡습니다**
-// — 살아 있는 튜플마다 대응하는 인덱스 엔트리가 있어야 한다는 교차 불변식에
-// 걸립니다(`Missing index entry ... in index __pk_t_id`). 즉 탐지 능력은 있지만
-// 엔진 바깥, 오프라인에만 있습니다. 런타임에는 아무것도 없습니다.
+// 체크섬은 **고쳐 주지는 않습니다** — 알려 줄 뿐입니다. 찢긴 페이지에서 살아
+// 남으려면 체크포인트 후 첫 수정 때 그 페이지의 전 이미지를 WAL 에 한 번 싣는
+// 것(`PageImage`)이 필요하고, 그건 다음 단계입니다. 이 테스트가 보는 것은
+// 딱 **탐지까지** 입니다.
 namespace {
 
 std::vector<uint8_t> TornReadPage(const std::filesystem::path& p, uint32_t page_id) {
@@ -3744,7 +3761,7 @@ uint32_t TornFindFirstTupleDataPage(const std::filesystem::path& p) {
 
 } // namespace
 
-TEST(CanonTornPageTest, EngineDoesNotNoticeAHalfWrittenDataPage) {
+TEST(CanonTornPageTest, HalfWrittenDataPageFailsItsChecksum) {
     TempDb tmp("torn_page");
     constexpr int kRows = 300;
 
@@ -3792,33 +3809,110 @@ TEST(CanonTornPageTest, EngineDoesNotNoticeAHalfWrittenDataPage) {
     // 3. 찢습니다: 앞 4KB 는 새 이미지, 뒤 4KB 는 옛 이미지.
     TornWriteBackHalf(tmp.Path(), pid, old_image);
 
-    // 4. 엔진은 아무것도 알아채지 못합니다. WAL 은 잘려 있어 복구가 고칠 것도
-    //    없는데, 열리고 행 수까지 맞습니다.
+    // 4. 이제는 걸려야 합니다. 페이지를 읽는 순간 체크섬이 어긋나므로,
+    //    Open 에서 걸리거나(복구·카탈로그 적재가 그 페이지를 읽으면) 늦어도
+    //    그 페이지를 건드리는 첫 조회에서 걸립니다. 둘 중 어디서 걸리든
+    //    **조용히 틀린 값을 돌려주지 않는다** 는 것이 요점입니다.
+    std::string where, message;
+    auto reopened = Database::Open(tmp.Path().string());
+    if (reopened.IsError()) {
+        where = "Open";
+        message = reopened.Error();
+    } else {
+        auto db = std::move(reopened).Value();
+        auto all = db->Execute("SELECT id, pad FROM t ORDER BY id");
+        if (all.IsError()) {
+            where = "조회";
+            message = all.Error();
+        } else {
+            // 여기까지 왔다면 손상을 못 잡은 것입니다. 무엇이 보였는지 남겨야
+            // 다음 사람이 재지 않고 짚을 수 있습니다.
+            size_t stale = 0;
+            for (const auto& r : all.Value().rows) {
+                if (FormatValue(r[1]).rfind("AAAA", 0) == 0) ++stale;
+            }
+            ADD_FAILURE() << "찢긴 페이지 " << pid << " 를 아무것도 잡지 못했습니다. 행 "
+                          << all.Value().rows.size() << "개 중 커밋 전 값으로 되살아난 것 "
+                          << stale << "개 — 조용한 데이터 손상입니다";
+            db->Close();
+            return;
+        }
+    }
+
+    std::cout << "[torn-page] 페이지 " << pid << " 를 반만 되돌리니 " << where
+              << " 에서 걸렸습니다: " << message << "\n";
+    EXPECT_NE(message.find("checksum"), std::string::npos)
+        << "손상을 잡기는 했는데 체크섬 때문이 아닙니다. 다른 이유로 우연히 걸린 것이면 "
+           "이 테스트는 체크섬을 지켜 주지 못합니다: "
+        << message;
+    EXPECT_NE(message.find(std::to_string(pid)), std::string::npos)
+        << "어느 페이지가 깨졌는지 말해 주지 않습니다: " << message;
+}
+
+// 포맷 버전 2 로 만들어진 파일에는 체크섬이 없습니다. 거부하지 말고 그대로
+// 열려야 합니다 — 예약 필드가 `0` 인 것을 "체크섬 불일치" 로 읽으면 멀쩡한
+// 파일을 못 엽니다.
+//
+// 이 테스트가 있는 이유는 **실제로 그렇게 깨졌기 때문** 입니다. 처음에는
+// `DiskManager` 에 `has_page_checksums_` 플래그를 뒀는데, 이동 생성자와 이동
+// 대입이 멤버를 손으로 하나하나 옮기도록 쓰여 있어서 거기에 빠뜨렸습니다.
+// `Open` 이 값으로 돌려주며 이동하는 순간 플래그가 기본값 `true` 로 돌아가
+// 버전 2 파일을 전부 거부했습니다. 지금은 `header_.version` 에서 바로
+// 구하므로 어긋날 자리가 없지만, 그걸 지켜 주는 것은 이 테스트입니다.
+TEST(CanonPageChecksumTest, FormatVersionTwoFileOpensWithoutChecksums) {
+    TempDb tmp("v2_compat");
+
+    {
+        auto opened = Database::Open(tmp.Path().string());
+        ASSERT_TRUE(opened.IsOk()) << opened.Error();
+        auto db = std::move(opened).Value();
+        ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 PRIMARY KEY, pad CHAR(32) NOT NULL)").IsOk());
+        for (int i = 1; i <= 200; ++i) {
+            const std::vector<Value> ps{int64_t{i}, std::string("row-") + std::to_string(i)};
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?)", ps).IsOk());
+        }
+        ASSERT_TRUE(db->Checkpoint().IsOk());
+        db->Close();
+    }
+
+    // 체크섬이 없던 시절의 파일로 되돌립니다: 덮는 종류의 예약 자리를 `0` 으로
+    // 지우고, 헤더 버전을 2 로 내린 뒤 헤더 CRC 를 다시 계산합니다.
+    {
+        std::vector<uint8_t> file;
+        {
+            std::ifstream f(tmp.Path(), std::ios::binary);
+            file.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        ASSERT_EQ(file.size() % kPageSize, 0u);
+        const size_t npages = file.size() / kPageSize;
+        size_t cleared = 0;
+        for (size_t pid = 1; pid < npages; ++pid) {
+            uint8_t* page = file.data() + pid * kPageSize;
+            const size_t off = detail::PageChecksumOffset(page[0]);
+            if (off == detail::kNoPageChecksum) continue;
+            detail::PagePutU32LE(page + off, 0u);
+            ++cleared;
+        }
+        ASSERT_GT(cleared, 0u) << "덮는 페이지가 없어서 실험이 성립하지 않습니다";
+
+        detail::FileHeaderPage hdr{};
+        detail::DeserializeFileHeader(file.data(), hdr);
+        ASSERT_EQ(hdr.version, 3u) << "새로 만든 파일은 버전 3 이어야 합니다";
+        hdr.version = 2;
+        hdr.crc32 = detail::ComputeFileHeaderCrc(hdr);
+        detail::SerializeFileHeader(hdr, file.data());
+
+        std::ofstream f(tmp.Path(), std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    }
+
     auto reopened = Database::Open(tmp.Path().string());
     ASSERT_TRUE(reopened.IsOk())
-        << "Open 이 손상을 알아챘습니다 — 탐지 수단이 생겼다면 이 테스트를 뒤집어야 합니다: "
+        << "버전 2 파일을 거부했습니다. 체크섬이 없는 파일은 그대로 열려야 합니다: "
         << reopened.Error();
     auto db = std::move(reopened).Value();
-
     auto cnt = db->Execute("SELECT COUNT(*) FROM t");
     ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
-    EXPECT_EQ(FormatValue(cnt.Value().rows[0][0]), std::to_string(kRows))
-        << "행 수는 멀쩡해 보입니다 — 그래서 개수 검사로는 이 손상을 못 잡습니다";
-
-    // 그런데 커밋된 UPDATE 가 일부 행에서 되돌아가 있습니다.
-    auto all = db->Execute("SELECT id, pad FROM t ORDER BY id");
-    ASSERT_TRUE(all.IsOk()) << all.Error();
-    size_t stale = 0, fresh = 0;
-    for (const auto& r : all.Value().rows) {
-        const std::string pad = FormatValue(r[1]);
-        if (pad.rfind("BBBB", 0) == 0) ++fresh;
-        else if (pad.rfind("AAAA", 0) == 0) ++stale;
-    }
-    std::cout << "[torn-page] 페이지 " << pid << " 를 반만 되돌린 뒤: 행 "
-              << all.Value().rows.size() << "개 중 새 값 " << fresh
-              << ", 커밋 전 값으로 되살아난 것 " << stale << "\n";
-    EXPECT_GT(stale, 0u)
-        << "찢긴 페이지인데 되살아난 행이 없습니다 — 실험이 성립하지 않았습니다";
-    EXPECT_GT(fresh, 0u) << "앞 4KB 는 새 이미지로 남아 있어야 합니다";
+    EXPECT_EQ(FormatValue(cnt.Value().rows[0][0]), "200");
     db->Close();
 }

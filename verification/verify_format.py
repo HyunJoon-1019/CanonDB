@@ -1174,6 +1174,57 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
     }
 
 
+# 명세 3.2 "데이터 페이지 체크섬" 을 읽고 그대로 다시 구현한 것입니다. 구현을
+# 보고 쓴 것이 아니라 명세의 규약 -- 덮는 범위는 8KB 전체, 체크섬 필드 자신은
+# 0 으로 치환, 자리는 페이지 종류마다 다른 예약 바이트 -- 를 따릅니다.
+TUPLE_DATA_CHECKSUM_OFFSET = 36
+BTREE_CHECKSUM_OFFSET = 16
+
+
+def page_checksum_offset(page_type: int) -> Optional[int]:
+    if page_type == 3:  # TupleData
+        return TUPLE_DATA_CHECKSUM_OFFSET
+    if page_type in (4, 5):  # BTreeInternal, BTreeLeaf
+        return BTREE_CHECKSUM_OFFSET
+    return None
+
+
+def compute_page_checksum(page: bytes, off: int) -> int:
+    buf = bytearray(page)
+    buf[off : off + 4] = b"\x00\x00\x00\x00"
+    return crc32_ieee(bytes(buf))
+
+
+def verify_page_checksums(raw: bytes, hdr: FileHeader, warnings: List[str]) -> int:
+    """포맷 버전 3 부터 TupleData · BTree* 페이지는 자기 체크섬을 들고 있습니다.
+    이것이 찢긴 페이지(torn write)를 잡는 유일한 수단입니다 -- WAL 프레임 CRC 는
+    기록이 온전한지만 말해 주고, 그 기록을 적용받는 페이지가 온전한지는 말해
+    주지 않습니다. 버전 2 파일에는 체크섬이 없어 검사할 것이 없습니다."""
+    if hdr.version < 3:
+        warnings.append(
+            f"Format version {hdr.version}: data pages carry no checksum, "
+            f"so a torn page write cannot be detected in this file"
+        )
+        return 0
+    checked = 0
+    for pid in range(1, hdr.page_count):
+        page = raw[pid * PAGE_SIZE : (pid + 1) * PAGE_SIZE]
+        if len(page) != PAGE_SIZE:
+            raise ValueError(f"Short page {pid}")
+        off = page_checksum_offset(page[0])
+        if off is None:
+            continue
+        stored = u32_le(page, off)
+        computed = compute_page_checksum(page, off)
+        if stored != computed:
+            raise ValueError(
+                f"Page {pid} checksum mismatch: stored=0x{stored:08x}, "
+                f"computed=0x{computed:08x} (torn page write or bit rot)"
+            )
+        checked += 1
+    return checked
+
+
 def verify_db(db_path: str, wal_path: Optional[str]) -> Dict[str, Any]:
     with open(db_path, "rb") as f:
         raw = f.read()
@@ -1187,6 +1238,10 @@ def verify_db(db_path: str, wal_path: Optional[str]) -> Dict[str, Any]:
     expected_bytes = hdr.page_count * PAGE_SIZE
     if len(raw) != expected_bytes:
         raise ValueError(f"File size {len(raw)} != hdr.page_count * 8192 ({expected_bytes})")
+
+    # 구조를 뜯어보기 **전에** 체크섬부터 봅니다. 그래야 찢긴 페이지가 "슬롯
+    # 비트맵이 이상하다" 같은 2차 증상으로 보고되지 않고 원인으로 보고됩니다.
+    checksummed_pages = verify_page_checksums(raw, hdr, warnings)
 
     cat_next_tid, cat_next_iid, tables, indexes, cat_pages = parse_catalog(raw, hdr, used_pages)
     if cat_next_tid != hdr.next_table_id:
@@ -1262,6 +1317,10 @@ def verify_db(db_path: str, wal_path: Optional[str]) -> Dict[str, Any]:
         )
 
     result: Dict[str, Any] = {
+        "page_checksums": {
+            "verified_pages": checksummed_pages,
+            "covered_types": ["TupleData", "BTreeInternal", "BTreeLeaf"],
+        },
         "file_header": {
             "magic": hdr.magic,
             "version": hdr.version,
