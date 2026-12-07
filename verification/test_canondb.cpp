@@ -2517,7 +2517,8 @@ TEST(CanonPageInitWalTest, PageInitLogsOnlyTheNonZeroPrefixAndZeroFillsOnRedo) {
         auto splat_garbage = [&]() {
             std::fstream f(tmp.Path(), std::ios::in | std::ios::out | std::ios::binary);
             ASSERT_TRUE(f.good());
-            const std::vector<char> junk(kPageSize, '«');
+            // 0xAB. 문자 리터럴로 쓰면 char 가 signed 인 쪽에서 막힙니다.
+            const std::vector<char> junk(kPageSize, static_cast<char>(0xAB));
             for (uint32_t pid : reused_pids) {
                 f.seekp(static_cast<std::streamoff>(pid) * kPageSize, std::ios::beg);
                 f.write(junk.data(), static_cast<std::streamsize>(junk.size()));
