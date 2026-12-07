@@ -1,6 +1,6 @@
 # CanonDB 상세 기술 명세 (Storage, Binary Layout & Transaction Specification)
 
-> 대상 버전: **CanonDB v0.2.0** (`FileHeaderPage::kFormatVersion = 3`, `WalManager::kVersion = 3`)  
+> 대상 버전: **CanonDB v0.2.0** (`FileHeaderPage::kFormatVersion = 3`, `WalManager::kVersion = 4`)  
 > 이 문서는 `.cdb` / `.cdb.wal` 바이너리 포맷의 정확한 바이트 오프셋, 체크섬(CRC-32) 검증 범위, 고정 폭 컬럼 인코딩, MVCC 동시성 제어, 원자적 커밋 및 크래시 복구 규약을 정의합니다. 외부 툴(예: **Canon Studio** 페이지·헥스 인스펙터) 연동 시 본 명세를 기준으로 파싱할 수 있습니다.
 
 ---
@@ -267,14 +267,19 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
   - `PageDelta`: `payload_len = meta_len + 2 * data_len` (범위: `9 <= payload_len <= 16,409`)
   - `PageZeroFill`: `payload_len = meta_len + data_len` (`new_bytes` 생략 — 구간 전부가 `0x00` 이 된다는 뜻, `offset + data_len <= 8192`, `data_len >= 1`)
   - `PageInit`: `payload_len = meta_len + data_len` (`old_bytes` 생략, `offset = 0` 미사용, `0 <= data_len <= 8192`)
+  - `PageImage`: `payload_len = meta_len + data_len` (`PageInit` 과 배치가 같습니다 — `old_bytes` 생략, `offset = 0` 미사용, `0 <= data_len <= 8192`, 뒤쪽 `0x00` 최대한 잘라냄)
   - `BTreeLeafInsert` / `BTreeLeafDelete`: `payload_len = meta_len + data_len` (`old_bytes` 생략, `offset = 0` 미사용)
   - `SlotInsert`: `payload_len = meta_len + data_len` (`old_bytes` 생략, `data_len = row_stride`, `offset` = 슬롯 인덱스)
   - `BeginTxn` / `CommitTxn` / `AbortTxn` / `Checkpoint` / `FreePage`: `data_len = 0` (`payload_len = meta_len`)
-  - `type` (`WalRecordType`): `1 = BeginTxn`, `2 = CommitTxn`, `3 = AbortTxn`, `4 = PageDelta`, `5 = Checkpoint`, `6 = PageInit`, `7 = FreePage`, `8 = BTreeLeafInsert`, `9 = BTreeLeafDelete`, `10 = SlotInsert`, `11 = PageZeroFill`
+  - `type` (`WalRecordType`): `1 = BeginTxn`, `2 = CommitTxn`, `3 = AbortTxn`, `4 = PageDelta`, `5 = Checkpoint`, `6 = PageInit`, `7 = FreePage`, `8 = BTreeLeafInsert`, `9 = BTreeLeafDelete`, `10 = SlotInsert`, `11 = PageZeroFill`, `12 = PageImage`
   - `BeginTxn` / `CommitTxn` / `AbortTxn` / `Checkpoint`: `page_id = 0xFFFFFFFF`, `offset = 0`, `data_len = 0`
-- **WAL 버전 `1` · `2` 와의 관계** — `WalManager::kVersion` 이 `3` 입니다. 버전 `1` 의 페이로드는 생략 비트가 없는 고정 `25` 바이트 메타이고 필드 순서가 `lsn(8) | txn_id(8) | type(1) | page_id(4) | offset(2) | data_len(2)` 였습니다. 읽는 쪽은 헤더의 버전을 보고 두 배치를 모두 받아들여야 합니다 — 버전 `1` 로 적힌 WAL 은 구버전에서 크래시한 뒤 남은 파일일 수 있고, 그것을 거절하면 복구할 수 있는 데이터를 버리는 것이 됩니다. 버전 `2` 는 프레임 배치가 버전 `3` 과 **똑같고** `PageZeroFill`(`11`)만 없습니다 — 그래서 버전을 올렸습니다. 올리지 않으면 구버전이 이 레코드를 길이 공식까지 멀쩡하게 읽어 놓고 종류를 몰라 조용히 건너뛰어, 비워야 할 구간이 남은 채로 열립니다. 쓰는 쪽은 버전 `3` 만 적습니다.
+- **WAL 버전 `1` · `2` · `3` 과의 관계** — `WalManager::kVersion` 이 `4` 입니다. 버전 `1` 의 페이로드는 생략 비트가 없는 고정 `25` 바이트 메타이고 필드 순서가 `lsn(8) | txn_id(8) | type(1) | page_id(4) | offset(2) | data_len(2)` 였습니다. 읽는 쪽은 헤더의 버전을 보고 두 배치를 모두 받아들여야 합니다 — 버전 `1` 로 적힌 WAL 은 구버전에서 크래시한 뒤 남은 파일일 수 있고, 그것을 거절하면 복구할 수 있는 데이터를 버리는 것이 됩니다. 버전 `2` 는 프레임 배치가 지금과 **똑같고** `PageZeroFill`(`11`) 과 `PageImage`(`12`) 가 없고, 버전 `3` 은 `PageImage` 만 없습니다 — 그래서 올릴 때마다 버전을 올렸습니다. 올리지 않으면 구버전이 새 레코드를 길이 공식까지 멀쩡하게 읽어 놓고 종류를 몰라 **조용히 건너뜁니다**: `PageZeroFill` 을 건너뛰면 비워야 할 구간이 남고, `PageImage` 를 건너뛰면 반만 쓰인 페이지가 고쳐지지 않은 채 열립니다 — 그 레코드가 있는 이유 전부입니다. 쓰는 쪽은 버전 `4` 만 적습니다.
   - `PageDelta`: 변경 전 이미지 `old_bytes[data_len]`과 변경 후 이미지 `new_bytes[data_len]`을 모두 포함해 단일 레코드로 Redo와 Undo를 모두 지원 (`offset + data_len <= 8192`).
   - `PageInit`: 방금 할당된 0-초기화 페이지의 내용만(`old_bytes` 없이) 기록해 2배 WAL 증폭을 제거하며, Undo 시 페이지를 `Free` 리스트로 반환합니다. 페이로드는 **페이지의 앞 `data_len` 바이트**이고, `data_len` 이후 `8192 - data_len` 바이트는 모두 `0x00` 이라는 뜻입니다 — 적용기는 8KB 버퍼를 `0x00` 으로 채운 뒤 앞 `data_len` 바이트만 올립니다. 기록하는 쪽은 **뒤쪽 `0x00` 을 최대한 잘라야** 합니다: `data_len > 0` 이면 `new_bytes[data_len - 1] != 0x00` 이고, `data_len == 0` 은 페이지 전체가 `0x00` 이라는 뜻입니다.
+  - `PageImage`: **체크포인트 구간 안에서 그 페이지를 처음 수정하기 직전의 페이지 전체 이미지** 입니다(§3.3). 배치 규약은 `PageInit` 과 같습니다 — 이미지를 한 번만 싣고(`old_bytes` 없음), `offset` 은 쓰지 않고, 뒤쪽 `0x00` 을 최대한 잘라냅니다. 다른 것은 **뜻** 뿐입니다: `PageInit` 은 "이 페이지를 새로 만든다", `PageImage` 는 "이 페이지를 이 모습으로 되돌린 뒤 뒤따르는 좁은 레코드를 그 위에 올려라".
+    Redo 는 **디스크의 현재 이미지를 읽지 않고** 8KB 버퍼를 `0x00` 으로 채운 뒤 페이로드 `data_len` 바이트를 올려 통째로 씁니다. 읽어서 덧칠하면 찢긴 바이트가 그대로 남아, 이 레코드가 하려는 일을 못 합니다. 통째 쓰기라 몇 번 다시 돌려도 결과가 같고, 형제 페이지를 읽지 않으며, "이미 했는지" 를 가릴 안정된 술어도 필요하지 않습니다 — §5.3 의 멱등성 논증이 그대로 성립하고 페이지 LSN 도 필요 없습니다.
+    **Undo 는 아무것도 하지 않습니다.** 이 이미지는 "구간이 시작될 때의 모습" 이지 "이 트랜잭션이 시작될 때의 모습" 이 아니므로, 여기서 되돌리면 그 사이 다른 트랜잭션이 커밋한 변경까지 함께 지웁니다. 되돌리기는 뒤따르는 좁은 레코드들이 각자 역연산 · 전 이미지로 합니다.
+    **같은 구간에서 같은 페이지의 두 번째 수정은 다시 싣지 않습니다.** 그래서 값이 행당이 아니라 **페이지당 구간당** 입니다. 새로 만든 페이지도 싣지 않습니다 — `PageInit` 이 이미 통째 이미지이고 redo 가 같은 방식으로 통째로 쓰므로, 그 한 장이 찢긴 페이지도 고칩니다.
   - `PageZeroFill`: **페이지의 한 구간을 전부 `0x00` 으로 되돌리는** 물리 레코드입니다. 변경 전 이미지 `old_bytes[data_len]` 만 싣고 변경 후 이미지는 싣지 않습니다 — 구간이 전부 `0x00` 이 되는 것이 이 종류의 뜻입니다. Redo 는 `[offset, offset + data_len)` 을 `0x00` 으로 채우고, Undo 는 `old_bytes` 를 되돌립니다. 둘 다 통째 덮어쓰기라 몇 번 다시 돌려도 결과가 같습니다.
     같은 일을 `PageDelta` 로 적으면 구간이 전·후 두 번 실립니다. 쓰이는 자리는 B+Tree 노드 분할입니다(§2.4): 오른쪽으로 옮겨간 절반을 왼쪽 노드에서 비워야 하는데, 그 구간의 전 이미지는 Undo 에 꼭 필요합니다 — 되돌리면 `key_count` 가 다시 늘어나 그 슬롯들이 되살아나고, 그 사이 들어온 삽입이 `memmove` 로 그 자리를 덮어썼을 수 있기 때문입니다. 그래서 "안 싣기" 는 안 되고 "한 번만 싣기" 가 됩니다.
     **이미 전부 `0x00` 인 구간에는 이 레코드를 쓰지 않습니다** — 아무 일도 하지 않는 레코드이고, `tools/verify_format.py` 가 `old_bytes` 가 전부 `0` 인 프레임을 형식 위반으로 잡아냅니다.
@@ -343,21 +348,34 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 | `LobData` (`7`) | — | `chunk_crc32` 와 스트림 전체 `LobRef::crc32` 가 이미 있습니다 |
 | `Free` (`6`) | — | 내용이 없습니다 |
 
-- **언제 찍고 언제 보는가**: 체크섬은 **디스크에만 있는 것** 입니다. `DiskManager::WritePage` 가 내려쓸 때 찍고, `ReadPage` 가 읽을 때 검사한 뒤 **그 자리를 `0` 으로 되돌려** 호출자에게 줍니다. 그래서 메모리 안의 페이지에서는 이 필드가 언제나 `0` 이고, **WAL 레코드가 체크섬을 싣는 일도, 복구가 체크섬을 다시 계산할 일도 없습니다.** 레코드 종류 11가지와 복구 3단계는 하나도 바뀌지 않았습니다.
+- **언제 찍고 언제 보는가**: 체크섬은 **디스크에만 있는 것** 입니다. `DiskManager::WritePage` 가 내려쓸 때 찍고, `ReadPage` 가 읽을 때 검사한 뒤 **그 자리를 `0` 으로 되돌려** 호출자에게 줍니다. 그래서 메모리 안의 페이지에서는 이 필드가 언제나 `0` 이고, **WAL 레코드가 체크섬을 싣는 일도, 복구가 체크섬을 다시 계산할 일도 없습니다.** 이 체크섬 때문에 바뀐 WAL 레코드도 복구 단계도 없습니다.
 - **어긋나면**: `ReadPage` 가 `ErrorCode::CorruptedData` 를 돌려주며 **어느 페이지인지와 저장·계산된 값** 을 함께 말합니다. 열다가 그 페이지를 읽으면 `Database::Open` 에서, 아니면 그 페이지를 건드리는 첫 조회에서 걸립니다. 어디서 걸리든 **조용히 틀린 값을 돌려주지 않는다** 는 것이 요점입니다.
 - **포맷 버전 `2` 와의 관계**: 페이지 배치는 **버전 2 와 똑같습니다**. 그래도 버전을 올리는 이유는 하나인데, 올리지 않으면 버전 2 파일의 예약 필드가 `0` 인 것을 새 빌드가 "체크섬 불일치" 로 읽고 멀쩡한 파일을 거부합니다. 그래서 버전으로 갈라, **`2` 는 검사를 켜지 않고 그대로 읽습니다**(`DiskManager::HasPageChecksums()` 가 `false`). 버전을 올려 주지도 않습니다 — 헤더만 `3` 으로 바꾸면 이미 있는 페이지들은 체크섬이 없는데 있다고 주장하는 파일이 됩니다. 버전 2 파일은 **보호가 없다** 는 뜻이기도 해서, 독립 검증기는 그럴 때 경고를 남깁니다.
 - **값**: 재어 보니 **공짜에 가깝습니다.** 21,000행 적재가 61.4 → 61.2 ms(흔들림 안), PK 포인트 조회 p50 `0.009 ms` 그대로, 적재 WAL `3,444 KB` 그대로입니다. 체크섬이 실제 디스크 입출력에만 붙고, 버퍼 풀에서 맞은 페이지는 건드리지 않기 때문입니다.
 
-#### 체크섬이 하지 않는 일
+#### 체크섬만으로는 고치지 못한다 — `PageImage`
 
-체크섬은 **알려 줄 뿐 고쳐 주지 않습니다.** 찢긴 페이지에서 **살아남으려면** 그 페이지의 온전한 이미지가 어딘가에 있어야 하고, 지금은 없습니다 — 좁은 델타와 논리 레코드만 있습니다. 그래서 체크섬 뒤의 상태는 "조용한 오답" 이 아니라 **"분명한 실패"** 이고, 그게 개선의 전부입니다.
+체크섬은 **알려 줄 뿐 고쳐 주지 않습니다.** 찢긴 페이지에서 **살아남으려면** 그 페이지의 온전한 이미지가 어딘가에 있어야 하고, 좁은 델타와 논리 레코드만으로는 바탕이 없습니다. 그래서 체크섬까지만 한 상태는 "조용한 오답" 이 아니라 **"분명한 실패"** 였고, 그게 전부였습니다.
 
-살아남게 하는 길은 두 가지이고, 둘 다 값이 셉니다.
+그래서 `PageImage`(타입 `12`, WAL 버전 `4`) 를 넣었습니다 — **체크포인트 구간 안에서 그 페이지를 처음 수정하기 직전에 8KB 전체 이미지를 한 장 싣습니다**(PostgreSQL 의 `full_page_writes`). 규약은 §3.2 에, 복구에서의 자리는 §5.3 에 있습니다. 왜 이 모양이 이 형식에 맞는지만 여기 적습니다: 이미지 하나만 싣고, 구간 전체를 통째로 덮어쓰고, 다시 돌려도 결과가 같고, 형제 페이지를 읽지 않습니다 — `PageZeroFill` 과 같은 모양이라 §5.3 의 멱등성 논증이 그대로 서고 **페이지 LSN 이 필요 없습니다.**
 
-1. **체크포인트 후 첫 수정 때 그 페이지의 전 이미지를 WAL 에 한 번 싣기** (PostgreSQL 의 `full_page_writes`). Redo 가 그 이미지로 페이지를 되돌린 뒤 뒤따르는 좁은 레코드들이 그 위에 올라갑니다. 이 레코드는 **이미지 하나만 싣고, 구간 전체를 통째로 덮어쓰고, 다시 돌려도 결과가 같고, 다른 페이지를 읽지 않습니다** — `PageZeroFill`(타입 `11`) 과 같은 모양이라 §5.3 의 멱등성 논증이 그대로 성립하고 페이지 LSN 도 필요 없습니다. 값은 **페이지당 체크포인트 구간당 8KB** 입니다. 21,000행 적재(데이터 파일 1,832 KB)로 재면 적재 WAL 이 `3,444 → 약 5,276 KB`, 행당 `172 → 약 259 B` 입니다.
-2. **이중 쓰기 버퍼** (InnoDB). WAL 은 안 늘지만 페이지 쓰기가 2배가 되고, 파일 포맷에 영역 하나와 복구 경로 하나가 늘어납니다.
+**왜 이것으로 충분한가.** 데이터 파일에 페이지가 내려가는 길은 체크포인트 플러시, 버퍼 풀 축출(WAL-before-Evict), 복구의 쓰기 셋뿐입니다. 셋 다 "그 구간의 WAL 이 아직 살아 있는 동안" 에 일어납니다 — `WalManager::Reset()` 은 더티 페이지가 전부 내려가고 `DiskManager::Sync()` 까지 끝난 **뒤에** 불립니다(§5.4). 그래서 어느 지점에서 전원이 나가도, 반만 쓰인 페이지에는 같은 구간의 `PageImage` 가 WAL 에 함께 남아 있습니다. `Reset()` 뒤의 디스크 이미지는 이미 동기화되었으므로 그 전의 찢긴 페이지는 더 있을 수 없고, 그 시점에 구간 상태를 비웁니다.
 
-1번이 이 형식에 더 맞습니다 — 레코드 종류 하나를 더하는 일이고, 새 온디스크 영역도 새 복구 단계도 없습니다. 아직 하지 않았습니다.
+**값.** 작업 성격에 따라 완전히 다릅니다.
+
+| 작업 | WAL | 비고 |
+|---|---|---|
+| 21,000행 적재 | `3,444 KB` → **`3,444 KB`** (행당 `172 B` 그대로) | `PageImage` 레코드가 **하나도 안 나옵니다** |
+| 2,000행 전체 `UPDATE` 한 번 (체크포인트 직후) | `549 KB` → **`821 KB`** (**+49.5%**, 행당 `275 → 411 B`) | 이미지 38장, `271,813 B` |
+| 2,000행 전체 `UPDATE` 20회 | `2,795 KB` → **`2,939 KB`** (**+5.2%**) | 자동 체크포인트와 재수정이 값을 나눠 받습니다 |
+
+적재가 공짜인 것은 **적재가 만드는 페이지가 전부 새 페이지** 이기 때문입니다 — `PageInit` 이 이미 통째 이미지이므로 `PageImage` 를 또 싣지 않습니다. 값이 드러나는 자리는 이미 있는 페이지를 다시 더럽히는 쪽이고, 한 번의 전체 `UPDATE` 가 그 최악입니다: 모든 페이지를 한 구간 안에서 정확히 한 번씩 건드려 나눠 받을 상대가 없습니다. 같은 `UPDATE` 를 스무 번 돌리면 `+5.2%` 로 떨어집니다.
+
+> **정정.** 이 자리에 전에 "적재 WAL `3,444 → 약 5,276 KB`, 행당 `172 → 약 259 B`(+53%)" 라고 적어 두었습니다. **틀렸습니다.** 데이터 파일 크기를 페이지 수로 나눠 "모든 페이지가 이미지 한 장씩" 으로 셌는데, 적재의 페이지는 전부 `PageInit` 이 덮으므로 실제로는 한 장도 안 나옵니다. 재지 않고 계산한 값을 적은 자리였습니다.
+
+시간 쪽은 적재 `59.6 → 61.4 ms` 인데, 이 벤치마크의 실행 간 흔들림이 10% 안이라 조각 하나 크기와 구별되지 않습니다 — 바이트 수는 실행마다 한 바이트까지 같지만 시간은 그렇지 않아서, 어디를 고칠지는 바이트 수로 정합니다. 다만 처음 쓴 코드는 적재를 **`61 → 124 ms` 로 두 배** 로 만들었습니다 — 구간 검사보다 "뒤쪽 `0x00` 자르기" 를 앞에 둬서, 이미 이미지를 실은 페이지에도 8KB 를 매번 훑었습니다. **로그 바이트는 한 바이트도 늘지 않아서 바이트 수만 보면 공짜로 보이는 자리** 였습니다.
+
+**하지 않은 것.** 이중 쓰기 버퍼(InnoDB 방식)는 WAL 을 안 늘리는 대신 페이지 쓰기를 2배로 하고, 파일 포맷에 영역 하나와 복구 경로 하나를 들입니다. 위쪽이 레코드 종류 하나를 더하는 일로 끝나고 새 온디스크 영역도 새 복구 단계도 없으므로 그쪽을 골랐습니다. `PageImage` 를 끌 수 있는 설정도 두지 않았습니다 — 적재에서는 값이 `0` 이고, 켜고 끄는 손잡이를 두면 찢긴 페이지를 못 고치는 상태가 조용히 기본값이 될 수 있습니다. 업데이트가 많은 쪽에서 `+49.5%` 가 실제로 문제가 되면 그때 손잡이를 답으로 꺼내는 것이 맞다고 봅니다.
 
 ---
 
@@ -413,9 +431,9 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
 2. **Pass 1 — Analysis & 용량 확보**:
    - 유효 레코드를 스캔하여 `CommitTxn`이 존재하는 `committed` 트랜잭션 집합을 구성하고, `PageDelta` / `PageInit` / `BTreeLeafInsert` / `BTreeLeafDelete` / `SlotInsert`가 참조한 최대 `page_id + 1`만큼 `.cdb` 파일을 0-초기화 확장(`DiskManager::EnsurePageCapacity`)합니다.
 3. **Pass 2 — Redo (순방향 LSN)**:
-   - 모든 `PageDelta` / `PageZeroFill` / `PageInit` / `FreePage` 레코드를 순방향으로 재적용합니다. `PageZeroFill` 은 후 이미지를 싣지 않으므로 `[offset, offset + data_len)` 을 `0x00` 으로 채웁니다(§3.2). `PageInit`은 디스크의 현재 이미지를 읽지 않고 8KB 버퍼를 `0x00`으로 채운 뒤 페이로드 `data_len` 바이트를 올립니다(§3.2) — 페이지를 처음부터 만드는 레코드이므로 덧칠이 아니라 통째 쓰기이고, 그래서 몇 번 다시 돌려도 결과가 같습니다. (`free_pages` 추적 갱신 포함) `BTreeLeafInsert` / `BTreeLeafDelete` / `SlotInsert`는 멱등 적용기로 재적용하며, 대상 페이지의 종류나 기하(`key_size`, `row_stride`, `capacity`)가 레코드와 다르면 조용히 넘기지 않고 `ErrorCode::CorruptedData`로 멈춥니다 — 넘기면 인덱스나 행이 반쯤 적용된 상태로 열립니다.
+   - 모든 `PageImage` / `PageDelta` / `PageZeroFill` / `PageInit` / `FreePage` 레코드를 순방향으로 재적용합니다. `PageImage` 는 `PageInit` 과 같은 방식으로 **디스크를 읽지 않고** 8KB 를 통째로 씁니다 — 그 페이지가 반만 쓰인 채 남아 있을 수 있고, 그걸 고치는 것이 이 레코드가 있는 이유입니다(§3.3). 이 레코드 뒤에 오는 같은 페이지의 좁은 레코드들은 그 위에 LSN 순서로 올라가고, 그때는 체크섬이 다시 맞아 있으므로 `ReadPage` 가 통과합니다. `PageZeroFill` 은 후 이미지를 싣지 않으므로 `[offset, offset + data_len)` 을 `0x00` 으로 채웁니다(§3.2). `PageInit`은 디스크의 현재 이미지를 읽지 않고 8KB 버퍼를 `0x00`으로 채운 뒤 페이로드 `data_len` 바이트를 올립니다(§3.2) — 페이지를 처음부터 만드는 레코드이므로 덧칠이 아니라 통째 쓰기이고, 그래서 몇 번 다시 돌려도 결과가 같습니다. (`free_pages` 추적 갱신 포함) `BTreeLeafInsert` / `BTreeLeafDelete` / `SlotInsert`는 멱등 적용기로 재적용하며, 대상 페이지의 종류나 기하(`key_size`, `row_stride`, `capacity`)가 레코드와 다르면 조용히 넘기지 않고 `ErrorCode::CorruptedData`로 멈춥니다 — 넘기면 인덱스나 행이 반쯤 적용된 상태로 열립니다.
 4. **Pass 3 — Undo (역방향 LSN)**:
-   - 전체 레코드를 역순으로 훑어 **`txn_id`가 `committed` 집합에 없는(`Uncommitted` / `Aborted`)** `PageDelta` · `PageZeroFill` 의 `old_bytes`를 복원하고, 미커밋 `PageInit` 페이지는 프리 리스트 집합에 반환합니다. 미커밋 `BTreeLeafInsert` / `BTreeLeafDelete`는 역연산(삽입이었으면 삭제, 삭제였으면 삽입)으로 되돌리고, 미커밋 `SlotInsert`는 점유 비트를 내리고 슬롯 본문을 `0x00`으로 채워 되돌립니다(§3.2). 이후 `DiskManager::RebuildFreeList`로 `free_page_head` 체인을 디스크에 재구성합니다.
+   - 전체 레코드를 역순으로 훑어 **`txn_id`가 `committed` 집합에 없는(`Uncommitted` / `Aborted`)** `PageDelta` · `PageZeroFill` 의 `old_bytes`를 복원하고, 미커밋 `PageInit` 페이지는 프리 리스트 집합에 반환합니다. `PageImage` 는 커밋 여부와 무관하게 **되돌리지 않습니다**(§3.2). 미커밋 `BTreeLeafInsert` / `BTreeLeafDelete`는 역연산(삽입이었으면 삭제, 삭제였으면 삽입)으로 되돌리고, 미커밋 `SlotInsert`는 점유 비트를 내리고 슬롯 본문을 `0x00`으로 채워 되돌립니다(§3.2). 이후 `DiskManager::RebuildFreeList`로 `free_page_head` 체인을 디스크에 재구성합니다.
 5. **동기화 및 새 세션 시작**:
    - `disk.Sync()`로 `.cdb`를 디스크에 내리고, `FileHeaderPage::next_txn_id`가 `replay.max_txn_id + 1` 이상이 되도록 보정한 뒤, `.cdb.wal`을 초기 16B 헤더 상태로 리셋(`wal.Reset()`)합니다.
 

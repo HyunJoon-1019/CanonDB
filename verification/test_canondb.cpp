@@ -3916,3 +3916,166 @@ TEST(CanonPageChecksumTest, FormatVersionTwoFileOpensWithoutChecksums) {
     EXPECT_EQ(FormatValue(cnt.Value().rows[0][0]), "200");
     db->Close();
 }
+
+// ---------------------------------------------------------------------------
+// 찢긴 페이지에서 **살아남기** (PageImage, WAL 버전 4)
+//
+// 위의 `CanonTornPageTest` 는 탐지까지만 봅니다 — 체크포인트가 끝나고 WAL 이
+// 잘린 뒤의 손상이라, 그 페이지를 되돌릴 기록이 로그에 없습니다.
+//
+// 진짜 torn write 는 그 자리에서 나지 않습니다. **체크포인트가 더티 페이지를
+// 내려쓰는 중** 에 나고, 그때 WAL 은 아직 그 구간을 들고 있습니다. 그래서
+// 체크포인트 구간 안에서 그 페이지를 처음 고치기 직전에 8KB 전체 이미지를
+// 한 장 싣어 두면(`PageImage`), redo 가 그 이미지를 통째로 덮어쓴 뒤 뒤따르는
+// 좁은 레코드들을 그 위에 올려 **페이지를 고칩니다.**
+//
+// 이 테스트가 만드는 상태는 그 크래시의 디스크 모습 그대로입니다 —
+// 데이터 파일은 체크포인트가 거의 다 내려쓴 뒤이고(한 페이지만 반쯤 쓰임),
+// WAL 은 아직 잘리지 않았습니다. 크래시 주입 하네스로는 만들 수 없는
+// 상태라(그쪽은 데이터 페이지가 늘 멀쩡합니다) 바이트를 직접 짭니다.
+TEST(CanonPageImageTest, RecoveryRepairsATornPageFromItsLoggedImage) {
+    TempDb tmp("torn_repair");
+    constexpr int kRows = 300;
+
+    // 1. 넣고 체크포인트. 여기까지가 "지난 구간" 입니다 — 페이지가 .cdb 에
+    //    내려가고 WAL 이 잘립니다.
+    {
+        auto opened = Database::Open(tmp.Path().string());
+        ASSERT_TRUE(opened.IsOk()) << opened.Error();
+        auto db = std::move(opened).Value();
+        ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 PRIMARY KEY, pad CHAR(64) NOT NULL)").IsOk());
+        auto begun = db->BeginTransaction();
+        ASSERT_TRUE(begun.IsOk());
+        auto txn = std::move(begun).Value();
+        for (int i = 1; i <= kRows; ++i) {
+            const std::vector<Value> ps{int64_t{i}, std::string("AAAA-") + std::to_string(i)};
+            ASSERT_TRUE(db->Execute(txn, "INSERT INTO t VALUES (?, ?)", ps).IsOk());
+        }
+        ASSERT_TRUE(txn.Commit().IsOk());
+        ASSERT_TRUE(db->Checkpoint().IsOk());
+        db->Close();
+    }
+
+    const uint32_t pid = TornFindFirstTupleDataPage(tmp.Path());
+    ASSERT_NE(pid, kInvalidPageId) << "TupleData 페이지를 못 찾았습니다";
+    const std::vector<uint8_t> gen1 = TornReadPage(tmp.Path(), pid);
+
+    // 2. 새 구간에서 커밋된 UPDATE 를 돌립니다. 이 구간의 WAL 바이트를
+    //    **Close 전에** 떠 둡니다 — Close 가 더티 페이지를 내려쓴 뒤 WAL 을
+    //    잘라 버리므로, 크래시 시점의 로그는 그 전에 받아 두어야 합니다.
+    //    `sync_wal_on_commit` 이 기본값이라 커밋 시점에 이미 디스크까지
+    //    내려가 있습니다.
+    std::vector<uint8_t> wal_at_crash;
+    {
+        auto opened = Database::Open(tmp.Path().string());
+        ASSERT_TRUE(opened.IsOk()) << opened.Error();
+        auto db = std::move(opened).Value();
+        const std::vector<Value> ps{std::string("BBBBBBBB")};
+        ASSERT_TRUE(db->Execute("UPDATE t SET pad = ?", ps).IsOk());
+
+        std::ifstream wf(tmp.WalPath(), std::ios::binary);
+        ASSERT_TRUE(wf.good()) << "WAL 파일을 열 수 없습니다";
+        wal_at_crash.assign(std::istreambuf_iterator<char>(wf), std::istreambuf_iterator<char>());
+
+        db->Close();
+    }
+
+    // 이 구간의 WAL 에 그 페이지의 통째 이미지가 실려 있어야 합니다. 없으면
+    // 복구가 고칠 바탕이 없고, 이 테스트는 아무것도 재지 못합니다.
+    // 뜬 바이트를 따로 읽혀 봅니다. 지금 WAL 파일 자체는 Close 가 비웠으므로
+    // 그걸 보면 안 됩니다.
+    {
+        const std::filesystem::path probe =
+            tmp.WalPath().string() + ".probe";
+        {
+            std::ofstream pf(probe, std::ios::binary | std::ios::trunc);
+            pf.write(reinterpret_cast<const char*>(wal_at_crash.data()),
+                     static_cast<std::streamsize>(wal_at_crash.size()));
+        }
+        auto replay = detail::WalManager::ReadAndRecover(probe);
+        ASSERT_TRUE(replay.IsOk()) << replay.Error();
+        size_t images = 0;
+        bool image_for_pid = false;
+        for (const auto& r : replay.Value().records) {
+            if (r.type != detail::WalRecordType::PageImage) continue;
+            ++images;
+            if (r.page_id == pid) image_for_pid = true;
+        }
+        std::cout << "[page-image] 이 구간 WAL 의 PageImage 레코드 " << images
+                  << "개, 페이지 " << pid << " 의 이미지 "
+                  << (image_for_pid ? "있음" : "없음") << "\n";
+        ASSERT_TRUE(image_for_pid)
+            << "페이지 " << pid << " 의 통째 이미지가 이 구간 WAL 에 없습니다. "
+               "복구가 고칠 바탕이 없으니 이 테스트는 아무것도 재지 못합니다";
+        std::error_code ec;
+        std::filesystem::remove(probe, ec);
+    }
+
+    const std::vector<uint8_t> gen2 = TornReadPage(tmp.Path(), pid);
+    ASSERT_FALSE(std::equal(gen1.begin() + 4096, gen1.end(), gen2.begin() + 4096))
+        << "페이지 " << pid << " 의 뒤 4KB 가 그대로입니다 — 찢어도 바뀌는 것이 없습니다";
+
+    // 3. 크래시 시점의 디스크를 짭니다: 체크포인트가 페이지들을 내려쓰다가
+    //    이 페이지의 앞 섹터만 쓰고 전원이 나간 꼴(앞 4KB 는 새 이미지, 뒤
+    //    4KB 는 옛 이미지), 그리고 아직 잘리지 않은 WAL.
+    TornWriteBackHalf(tmp.Path(), pid, gen1);
+    {
+        std::ofstream wf(tmp.WalPath(), std::ios::binary | std::ios::trunc);
+        wf.write(reinterpret_cast<const char*>(wal_at_crash.data()),
+                 static_cast<std::streamsize>(wal_at_crash.size()));
+    }
+
+    // 짠 것이 정말 찢겨 있는지 확인합니다 — 체크섬에서 걸리는 상태여야
+    // "복구가 고쳤다" 가 뜻을 가집니다.
+    {
+        const std::vector<uint8_t> torn = TornReadPage(tmp.Path(), pid);
+        const size_t coff = detail::PageChecksumOffset(torn[0]);
+        ASSERT_NE(coff, detail::kNoPageChecksum);
+        std::vector<uint8_t> probe(torn);
+        detail::PagePutU32LE(probe.data() + coff, 0u);
+        ASSERT_NE(detail::PageGetU32LE(torn.data() + coff),
+                  detail::ComputePageChecksum(probe.data(), coff))
+            << "짜 놓은 페이지가 체크섬을 통과합니다 — 찢긴 상태가 아닙니다";
+    }
+
+    // 4. 열면 복구가 돌고, 그 안에서 PageImage 가 이 페이지를 통째로 되돌린
+    //    뒤 좁은 레코드들이 그 위에 올라갑니다. 커밋된 UPDATE 가 전부
+    //    살아 있어야 합니다.
+    auto reopened = Database::Open(tmp.Path().string());
+    ASSERT_TRUE(reopened.IsOk())
+        << "찢긴 페이지를 복구가 고치지 못했습니다: " << reopened.Error();
+    auto db = std::move(reopened).Value();
+
+    auto all = db->Execute("SELECT id, pad FROM t ORDER BY id");
+    ASSERT_TRUE(all.IsOk()) << all.Error();
+    EXPECT_EQ(all.Value().rows.size(), static_cast<size_t>(kRows));
+    size_t stale = 0;
+    for (const auto& r : all.Value().rows) {
+        if (FormatValue(r[1]).rfind("AAAA", 0) == 0) ++stale;
+    }
+    EXPECT_EQ(stale, 0u)
+        << "커밋된 UPDATE 가 " << stale << "행에서 되돌아갔습니다 — 복구가 이미지를 "
+           "올린 뒤 좁은 레코드를 다시 적용하지 않은 것입니다";
+
+    // 인덱스 쪽도 같이 봅니다. 힙만 고치고 인덱스가 어긋나면 순차 스캔과
+    // 인덱스 스캔의 행 수가 갈립니다 — 전에 독립 검증기가 잡아낸 모양입니다.
+    auto one = db->Execute("SELECT pad FROM t WHERE id = 7");
+    ASSERT_TRUE(one.IsOk()) << one.Error();
+    ASSERT_EQ(one.Value().rows.size(), 1u);
+    EXPECT_EQ(FormatValue(one.Value().rows[0][0]), "BBBBBBBB");
+
+    // 고친 뒤의 페이지는 체크섬도 다시 맞아야 합니다. 복구가 WritePage 로
+    // 내려쓰므로 거기서 다시 찍힙니다.
+    ASSERT_TRUE(db->Checkpoint().IsOk());
+    db->Close();
+    {
+        const std::vector<uint8_t> fixed = TornReadPage(tmp.Path(), pid);
+        const size_t coff = detail::PageChecksumOffset(fixed[0]);
+        ASSERT_NE(coff, detail::kNoPageChecksum);
+        std::vector<uint8_t> probe(fixed);
+        detail::PagePutU32LE(probe.data() + coff, 0u);
+        EXPECT_EQ(detail::PageGetU32LE(fixed.data() + coff),
+                  detail::ComputePageChecksum(probe.data(), coff))
+            << "고쳐 놓은 페이지의 체크섬이 안 맞습니다";
+    }
+}

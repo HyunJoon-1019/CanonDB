@@ -248,6 +248,7 @@ const char* WalTypeName(detail::WalRecordType t) {
         case detail::WalRecordType::BTreeLeafDelete: return "BTreeLeafDelete";
         case detail::WalRecordType::SlotInsert: return "SlotInsert";
         case detail::WalRecordType::PageZeroFill: return "PageZeroFill: 분할로 빈 구간";
+        case detail::WalRecordType::PageImage: return "PageImage: 구간당 전 이미지";
     }
     return "?";
 }

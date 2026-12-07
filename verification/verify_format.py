@@ -59,6 +59,7 @@ WAL_TYPES = {
     9: "BTreeLeafDelete",
     10: "SlotInsert",
     11: "PageZeroFill",
+    12: "PageImage",
 }
 
 # Spec 2.5: 인덱스 키는 리틀엔디언 원본 그대로이므로 memcmp 순서가 논리
@@ -983,8 +984,8 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
     if magic != b"CNWL":
         raise ValueError(f"Invalid WAL magic: {magic!r}")
     version = u32_le(data, 4)
-    if version not in (1, 2, 3):
-        raise ValueError(f"Unexpected WAL version {version}, expected 1, 2 or 3")
+    if version not in (1, 2, 3, 4):
+        raise ValueError(f"Unexpected WAL version {version}, expected 1, 2, 3 or 4")
     reserved = u64_le(data, 8)
     if reserved != 0:
         raise ValueError(f"Unexpected WAL reserved field {reserved}")
@@ -1105,6 +1106,26 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
                 raise ValueError(
                     f"PageZeroFill at offset {pos} clears {data_len}B that were already "
                     f"all 0x00: the record changes nothing and must not be written"
+                )
+        elif rtype == 12:  # PageImage
+            # 명세 3.2 · 3.3: 체크포인트 구간 안에서 그 페이지를 처음 고치기
+            # 직전의 페이지 전체 이미지. 배치 규약은 PageInit 과 같습니다 —
+            # 이미지를 한 번만 싣고, offset 은 쓰지 않고, 뒤쪽 0x00 은
+            # 최대한 잘라야 합니다. 다른 것은 뜻뿐입니다: PageInit 은
+            # "이 페이지를 새로 만든다", PageImage 는 "이 페이지를 이
+            # 모습으로 되돌린 뒤 뒤따르는 좁은 레코드를 올려라".
+            if payload_len != meta_len + data_len or data_len > PAGE_SIZE:
+                raise ValueError(f"Invalid PageImage lengths at offset {pos}")
+            if offset != 0:
+                raise ValueError(
+                    f"PageImage at offset {pos} must leave offset unused, got {offset}"
+                )
+            if page_id == INVALID_PAGE_ID:
+                raise ValueError(f"PageImage at offset {pos} has no page_id")
+            if data_len > 0 and payload[meta_len + data_len - 1] == 0:
+                raise ValueError(
+                    f"PageImage at offset {pos} is not trimmed: "
+                    f"data_len={data_len} but its last byte is 0x00"
                 )
         elif rtype == 6:  # PageInit
             # 명세 3.2: 페이로드는 페이지의 앞 data_len 바이트이고 그 뒤는
