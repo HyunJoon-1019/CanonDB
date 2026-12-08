@@ -35,6 +35,9 @@ public:
         std::error_code ec;
         std::filesystem::remove(db_path_, ec);
         std::filesystem::remove(wal_path_, ec);
+        // 이중 쓰기 버퍼 사이드카도 같이 치웁니다
+        // (`TornPageProtection::DoubleWrite` 로 연 경우에만 생깁니다).
+        std::filesystem::remove(db_path_.string() + ".dwb", ec);
     }
     const std::filesystem::path& Path() const { return db_path_; }
     const std::filesystem::path& WalPath() const { return wal_path_; }
@@ -506,6 +509,46 @@ TEST(CanonLobAndWideCharTest, SupportsWideChar4000ClobAndMultiPageBinaryBlob) {
     EXPECT_EQ(std::get<BlobData>(r2.rows[0][2]).bytes[10000], 0x00);
 }
 
+namespace {
+
+/// 디스크의 페이지 하나를 손으로 고칩니다. `restamp` 가 참이면 고친 뒤 전체
+/// 페이지 체크섬을 **다시 찍습니다.**
+///
+/// 포맷 버전 4 부터 `Catalog` 와 `LobData` 도 전체 페이지 체크섬을 들기 때문에,
+/// 파일을 손으로 고치는 실험은 전부 `DiskManager::ReadPage` 에서 **먼저**
+/// 걸립니다. 그래서 그 아래 층 — 조각 CRC, 체인 순환 검출 — 을 그대로
+/// 시험하려면 체크섬을 다시 맞춰서 "체크섬은 통과하지만 내용이 틀린" 페이지를
+/// 만들어야 합니다. `restamp = false` 는 그 반대로, 체크섬 자체가 잡아내는지를
+/// 봅니다.
+template <typename Edit>
+void TamperPageOnDisk(const std::filesystem::path& path, uint32_t pid, bool restamp, Edit edit) {
+    std::vector<uint8_t> page(kPageSize, 0);
+    {
+        std::ifstream f(path, std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekg(static_cast<std::streamoff>(pid) * kPageSize);
+        f.read(reinterpret_cast<char*>(page.data()), kPageSize);
+    }
+    edit(page.data());
+    if (restamp) {
+        const size_t off = detail::PageChecksumOffset(page[0], detail::FileHeaderPage::kFormatVersion);
+        ASSERT_NE(off, detail::kNoPageChecksum);
+        detail::PagePutU32LE(page.data() + off, 0u);
+        detail::PagePutU32LE(page.data() + off, detail::ComputePageChecksum(page.data(), off));
+    }
+    {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        f.seekp(static_cast<std::streamoff>(pid) * kPageSize);
+        f.write(reinterpret_cast<const char*>(page.data()), kPageSize);
+        f.flush();
+    }
+}
+
+void PutU32LE(uint8_t* dst, uint32_t v) { detail::PagePutU32LE(dst, v); }
+
+} // namespace
+
 TEST(CanonLobIntegrityAndReclaimTest, DetectsChunkCrcTamperAndChainCycles) {
     TempDb tmp("lob_corrupt");
     uint32_t lob_pid1 = kInvalidPageId;
@@ -526,19 +569,11 @@ TEST(CanonLobIntegrityAndReclaimTest, DetectsChunkCrcTamperAndChainCycles) {
     }
     ASSERT_NE(lob_pid2, kInvalidPageId);
 
-    // 1) Flip 1 payload byte inside middle LobData page on disk -> chunk CRC mismatch
-    {
-        std::fstream fs(tmp.Path(), std::ios::in | std::ios::out | std::ios::binary);
-        ASSERT_TRUE(fs.is_open());
-        const std::streamoff off = static_cast<std::streamoff>(lob_pid2) * kPageSize + 25;
-        char b = 0;
-        fs.seekg(off);
-        fs.read(&b, 1);
-        b ^= 0x01;
-        fs.seekp(off);
-        fs.write(&b, 1);
-        fs.flush();
-    }
+    // 1) 가운데 LobData 페이지의 내용 1바이트를 뒤집습니다 -> 조각 CRC 불일치.
+    //    체크섬은 다시 찍어 줍니다 — 안 그러면 체크섬에서 먼저 걸려서 조각
+    //    CRC 쪽 길을 시험할 수가 없습니다.
+    TamperPageOnDisk(tmp.Path(), lob_pid2, /*restamp=*/true,
+                     [](uint8_t* page) { page[25] ^= 0x01; });
     {
         auto db = Database::Open(tmp.Path()).Value();
         auto r = db->Execute("SELECT bin FROM t WHERE id = 1;");
@@ -547,27 +582,134 @@ TEST(CanonLobIntegrityAndReclaimTest, DetectsChunkCrcTamperAndChainCycles) {
         EXPECT_NE(r.Error().find("chunk CRC"), std::string::npos);
     }
 
-    // 2) Corrupt LobPageHeader::next_page_id of lob_pid1 to point to itself -> cycle detection
-    {
-        std::fstream fs(tmp.Path(), std::ios::in | std::ios::out | std::ios::binary);
-        ASSERT_TRUE(fs.is_open());
-        const std::streamoff off = static_cast<std::streamoff>(lob_pid1) * kPageSize + 4;
-        uint8_t self_le[4]{
-            static_cast<uint8_t>(lob_pid1 & 0xFFu),
-            static_cast<uint8_t>((lob_pid1 >> 8) & 0xFFu),
-            static_cast<uint8_t>((lob_pid1 >> 16) & 0xFFu),
-            static_cast<uint8_t>((lob_pid1 >> 24) & 0xFFu),
-        };
-        fs.seekp(off);
-        fs.write(reinterpret_cast<const char*>(self_le), 4);
-        fs.flush();
-    }
+    // 2) lob_pid1 의 `next_page_id` 를 자기 자신으로 바꿉니다 -> 순환 검출.
+    //    여기도 체크섬을 다시 찍습니다.
+    TamperPageOnDisk(tmp.Path(), lob_pid1, /*restamp=*/true,
+                     [lob_pid1](uint8_t* page) { PutU32LE(page + 4, lob_pid1); });
     {
         auto db = Database::Open(tmp.Path()).Value();
         auto r = db->Execute("SELECT bin FROM t WHERE id = 1;");
         EXPECT_TRUE(r.IsError());
         EXPECT_EQ(r.Code(), ErrorCode::CorruptedData);
         EXPECT_NE(r.Error().find("Cycle"), std::string::npos);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LobData · Catalog 헤더도 체크섬이 덮는다 (포맷 버전 4)
+//
+// 버전 3 까지 이 두 종류는 **조각만** 덮는 CRC 에 기대고 있었습니다
+// (`LobPageHeader::chunk_crc32`, `CatalogPageHeader::crc32`). 헤더 20바이트는
+// 어느 CRC 에도 안 들어가서, `next_page_id` 한 비트가 뒤집히면 체인이 엉뚱한
+// 곳으로 이어져도 CRC 는 멀쩡했습니다. 위의 순환 검출이 그 자리를 막고 있었지만
+// 그건 "자기 자신을 가리키는" 모양만 잡습니다 — 다른 멀쩡한 페이지를 가리키면
+// 조용히 지나갑니다.
+//
+// 또 그 CRC 는 카탈로그를 **읽어 들일 때** 와 LOB 를 **조립할 때** 만 돌았습니다.
+// 전체 페이지 체크섬은 `DiskManager::ReadPage` 에 있으므로 **모든 읽기** 에서
+// 걸립니다.
+// ---------------------------------------------------------------------------
+TEST(CanonPageChecksumTest, CoversLobDataHeaderNotJustTheChunk) {
+    TempDb tmp("lob_hdr_crc");
+    uint32_t lob_pid = kInvalidPageId;
+    {
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 PRIMARY KEY, bin BLOB NOT NULL);").IsOk());
+        std::vector<uint8_t> payload(20000, 0xAB);
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{int64_t{1}}, Value{BlobData{payload}}}).IsOk());
+        const auto pages = DatabaseInspector::InspectPages(*db).Value();
+        for (const auto& pg : pages) {
+            if (pg.page_type_name == "LobData") { lob_pid = pg.page_id; break; }
+        }
+        db->Close();
+    }
+    ASSERT_NE(lob_pid, kInvalidPageId);
+
+    // 조각은 손대지 않고 **헤더의 next_page_id 만** 바꿉니다. 조각 CRC 는
+    // 그대로 맞으므로, 잡아낼 수 있는 것은 전체 페이지 체크섬뿐입니다.
+    TamperPageOnDisk(tmp.Path(), lob_pid, /*restamp=*/false,
+                     [](uint8_t* page) { PutU32LE(page + 4, 12345u); });
+
+    auto db = Database::Open(tmp.Path()).Value();
+    auto r = db->Execute("SELECT bin FROM t WHERE id = 1;");
+    EXPECT_TRUE(r.IsError()) << "헤더를 고친 LobData 페이지가 그대로 읽혔습니다";
+    EXPECT_EQ(r.Code(), ErrorCode::CorruptedData);
+    EXPECT_NE(r.Error().find("Page checksum mismatch"), std::string::npos) << r.Error();
+}
+
+TEST(CanonPageChecksumTest, CoversCatalogPages) {
+    TempDb tmp("cat_crc");
+    uint32_t cat_pid = kInvalidPageId;
+    {
+        auto db = Database::Open(tmp.Path()).Value();
+        ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 PRIMARY KEY, nm CHAR(32) NOT NULL);").IsOk());
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (1, 'a');").IsOk());
+        ASSERT_TRUE(db->Checkpoint().IsOk());
+        const auto pages = DatabaseInspector::InspectPages(*db).Value();
+        for (const auto& pg : pages) {
+            if (pg.page_type_name == "Catalog") { cat_pid = pg.page_id; break; }
+        }
+        db->Close();
+    }
+    ASSERT_NE(cat_pid, kInvalidPageId);
+
+    // 카탈로그 헤더의 `next_page_id` 를 고칩니다. 조각 CRC 는 조각만 덮으므로
+    // 이것만으로는 전에 아무 검사도 걸리지 않았습니다.
+    TamperPageOnDisk(tmp.Path(), cat_pid, /*restamp=*/false,
+                     [](uint8_t* page) { PutU32LE(page + 4, 9999u); });
+
+    auto opened = Database::Open(tmp.Path());
+    EXPECT_TRUE(opened.IsError()) << "헤더를 고친 카탈로그 페이지가 그대로 열렸습니다";
+    if (opened.IsError()) {
+        EXPECT_EQ(opened.Code(), ErrorCode::CorruptedData);
+        EXPECT_NE(opened.Error().find("Page checksum mismatch"), std::string::npos)
+            << opened.Error();
+    }
+}
+
+// 카탈로그 체인이 중간에서 끊기면 거부해야 합니다. 첫 장이 적어 둔
+// `total_bytes` 를 넣어 두고 쓰지 않아서, 끊긴 체인에서 모은 짧은 블롭이
+// 레코드 경계에서 딱 끝나면 그대로 받아들였습니다 — 표가 조용히 사라집니다.
+// 여기서는 체크섬을 다시 찍어 주므로, 잡아낼 수 있는 것은 길이 검사뿐입니다.
+TEST(CanonCatalogIntegrityTest, RejectsATruncatedCatalogChain) {
+    TempDb tmp("cat_chain");
+    uint32_t first_multi = kInvalidPageId;
+    {
+        auto db = Database::Open(tmp.Path()).Value();
+        // 카탈로그를 여러 장으로 밀어냅니다 (한 장은 8168B).
+        for (int i = 0; i < 80; ++i) {
+            const std::string t = "tbl_with_a_fairly_long_name_" + std::to_string(i);
+            auto r = db->Execute("CREATE TABLE " + t +
+                                 " (id INT64 NOT NULL PRIMARY KEY, first_column_name CHAR(32) NOT NULL,"
+                                 " second_column_name CHAR(32), third_column_name INT64);");
+            ASSERT_TRUE(r.IsOk()) << r.Error();
+        }
+        ASSERT_TRUE(db->Checkpoint().IsOk());
+
+        const auto pages = DatabaseInspector::InspectPages(*db).Value();
+        size_t n_cat = 0;
+        for (const auto& pg : pages) {
+            if (pg.page_type_name == "Catalog") {
+                ++n_cat;
+                if (first_multi == kInvalidPageId) first_multi = pg.page_id;
+            }
+        }
+        ASSERT_GT(n_cat, 1u) << "카탈로그가 한 장뿐이어서 체인을 끊어 볼 수 없습니다";
+        db->Close();
+    }
+    ASSERT_NE(first_multi, kInvalidPageId);
+
+    // 첫 장의 `next_page_id` 를 `kInvalidPageId` 로 — 체인을 거기서 끊습니다.
+    TamperPageOnDisk(tmp.Path(), first_multi, /*restamp=*/true,
+                     [](uint8_t* page) { PutU32LE(page + 4, kInvalidPageId); });
+
+    auto opened = Database::Open(tmp.Path());
+    EXPECT_TRUE(opened.IsError()) << "끊긴 카탈로그 체인이 그대로 열렸습니다";
+    if (opened.IsError()) {
+        EXPECT_EQ(opened.Code(), ErrorCode::CorruptedData);
+        EXPECT_NE(opened.Error().find("Catalog chain length mismatch"), std::string::npos)
+            << opened.Error();
     }
 }
 
@@ -3888,7 +4030,7 @@ TEST(CanonPageChecksumTest, FormatVersionTwoFileOpensWithoutChecksums) {
         size_t cleared = 0;
         for (size_t pid = 1; pid < npages; ++pid) {
             uint8_t* page = file.data() + pid * kPageSize;
-            const size_t off = detail::PageChecksumOffset(page[0]);
+            const size_t off = detail::PageChecksumOffset(page[0], detail::FileHeaderPage::kFormatVersion);
             if (off == detail::kNoPageChecksum) continue;
             detail::PagePutU32LE(page + off, 0u);
             ++cleared;
@@ -3897,7 +4039,8 @@ TEST(CanonPageChecksumTest, FormatVersionTwoFileOpensWithoutChecksums) {
 
         detail::FileHeaderPage hdr{};
         detail::DeserializeFileHeader(file.data(), hdr);
-        ASSERT_EQ(hdr.version, 3u) << "새로 만든 파일은 버전 3 이어야 합니다";
+        ASSERT_EQ(hdr.version, detail::FileHeaderPage::kFormatVersion)
+            << "새로 만든 파일은 지금 포맷 버전이어야 합니다";
         hdr.version = 2;
         hdr.crc32 = detail::ComputeFileHeaderCrc(hdr);
         detail::SerializeFileHeader(hdr, file.data());
@@ -4029,7 +4172,7 @@ TEST(CanonPageImageTest, RecoveryRepairsATornPageFromItsLoggedImage) {
     // "복구가 고쳤다" 가 뜻을 가집니다.
     {
         const std::vector<uint8_t> torn = TornReadPage(tmp.Path(), pid);
-        const size_t coff = detail::PageChecksumOffset(torn[0]);
+        const size_t coff = detail::PageChecksumOffset(torn[0], detail::FileHeaderPage::kFormatVersion);
         ASSERT_NE(coff, detail::kNoPageChecksum);
         std::vector<uint8_t> probe(torn);
         detail::PagePutU32LE(probe.data() + coff, 0u);
@@ -4070,7 +4213,7 @@ TEST(CanonPageImageTest, RecoveryRepairsATornPageFromItsLoggedImage) {
     db->Close();
     {
         const std::vector<uint8_t> fixed = TornReadPage(tmp.Path(), pid);
-        const size_t coff = detail::PageChecksumOffset(fixed[0]);
+        const size_t coff = detail::PageChecksumOffset(fixed[0], detail::FileHeaderPage::kFormatVersion);
         ASSERT_NE(coff, detail::kNoPageChecksum);
         std::vector<uint8_t> probe(fixed);
         detail::PagePutU32LE(probe.data() + coff, 0u);
@@ -4242,4 +4385,132 @@ TEST(CanonRowEstimateTest, RangeScanCountsTheHeapChainOnceUntilRowsChange) {
     const uint64_t p5 = pins_of(kRange);
     EXPECT_LE(p5, p2 + 2) << "무효화 뒤 한 번 센 다음 다시 캐시에 걸려야 합니다 (" << p5
                           << " vs " << p2 << ")";
+}
+
+// ---------------------------------------------------------------------------
+// ANALYZE — 통계를 켜는 길이 VACUUM 하나뿐이던 것
+//
+// `stats.valid` 는 `VACUUM` 만 켰습니다. 그래서 통계를 얻으려면 죽은 버전을
+// 걷어내고 WAL 을 자르고 파일을 줄이는 **쓰기 작업** 을 같이 해야 했고,
+// 트랜잭션 안에서는 아예 쓸 수 없었습니다.
+//
+// 재는 자리는 어림값이 **무엇을 세는가** 입니다. 통계가 없으면 힙 체인을 훑어
+// `alive_count` 를 더하는데 그것은 살아 있는 **버전** 수입니다 — MVCC `UPDATE`
+// 가 옛 버전을 남기므로, 100행을 두 번 갱신하면 300 이 나옵니다. `ANALYZE` 는
+// `ScanVisible` 로 **보이는 행** 을 세므로 100 이 나옵니다.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string PlanTextOf(Database& db, const std::string& sql) {
+    auto ex = db.Execute("EXPLAIN " + sql);
+    if (ex.IsError()) return "<EXPLAIN ERROR: " + ex.Error() + ">";
+    std::string out;
+    for (const auto& r : ex.Value().rows) {
+        for (const auto& v : r) out += FormatValue(v);
+        out += "\n";
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(CanonAnalyzeTest, TurnsTheRowEstimateFromVersionCountIntoRowCount) {
+    TempDb tmp("analyze");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, grp INT64 NOT NULL, pad CHAR(32) NOT NULL);").IsOk());
+    for (int i = 0; i < 100; ++i) {
+        auto ins = db->Execute("INSERT INTO t VALUES (?, ?, ?);",
+                               {Value{static_cast<int64_t>(i)},
+                                Value{static_cast<int64_t>(i % 5)},
+                                Value{std::string("aaaa")}});
+        ASSERT_TRUE(ins.IsOk()) << ins.Error();
+    }
+    // 전체 UPDATE 두 번 — 옛 버전이 힙에 남습니다. VACUUM 은 부르지 않습니다.
+    ASSERT_TRUE(db->Execute("UPDATE t SET pad = 'bbbb';").IsOk());
+    ASSERT_TRUE(db->Execute("UPDATE t SET pad = 'cccc';").IsOk());
+
+    // 통계가 없을 때: 어림값은 **버전** 수입니다.
+    const std::string before = PlanTextOf(*db, "SELECT pad FROM t");
+    EXPECT_NE(before.find("est_rows=300"), std::string::npos)
+        << "통계 없이 훑은 값이 버전 수(300)여야 합니다:\n" << before;
+
+    auto an = db->Execute("ANALYZE;");
+    ASSERT_TRUE(an.IsOk()) << an.Error();
+    EXPECT_NE(an.Value().message.find("Analyzed"), std::string::npos) << an.Value().message;
+
+    // ANALYZE 뒤: 보이는 행 수입니다.
+    const std::string after = PlanTextOf(*db, "SELECT pad FROM t");
+    EXPECT_NE(after.find("est_rows=100"), std::string::npos)
+        << "ANALYZE 뒤에는 보이는 행 수(100)여야 합니다:\n" << after;
+
+    // 그리고 실제 행 수와도 맞아야 합니다.
+    auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+    EXPECT_EQ(FormatValue(cnt.Value().rows[0][0]), "100");
+}
+
+// 비유일 인덱스 포인트 조회의 어림값은 통계가 있으면 `entry_count / ndv` 로,
+// 없으면 `표크기 / 10` 이라는 고정 추측으로 떨어집니다. grp 는 100행에 5값이라
+// 참값이 20 이고, 통계 없이는 300/10 = 30 이 나옵니다.
+TEST(CanonAnalyzeTest, GivesNonUniquePointLookupsRealNdvInsteadOfAGuess) {
+    TempDb tmp("analyzendv");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute(
+        "CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, grp INT64 NOT NULL);").IsOk());
+    for (int i = 0; i < 100; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?);",
+                                {Value{static_cast<int64_t>(i)},
+                                 Value{static_cast<int64_t>(i % 5)}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("CREATE INDEX idx_grp ON t (grp);").IsOk());
+
+    const std::string before = PlanTextOf(*db, "SELECT id FROM t WHERE grp = 3");
+    EXPECT_NE(before.find("est_rows=10"), std::string::npos)
+        << "통계 없이는 표크기/10 이라는 고정 추측이어야 합니다:\n" << before;
+
+    ASSERT_TRUE(db->Execute("ANALYZE t;").IsOk());
+
+    const std::string after = PlanTextOf(*db, "SELECT id FROM t WHERE grp = 3");
+    EXPECT_NE(after.find("est_rows=20"), std::string::npos)
+        << "ANALYZE 뒤에는 entry_count/ndv = 100/5 = 20 이어야 합니다:\n" << after;
+
+    // 참값과 맞는지도 봅니다.
+    auto r = db->Execute("SELECT COUNT(*) FROM t WHERE grp = 3;");
+    ASSERT_TRUE(r.IsOk()) << r.Error();
+    EXPECT_EQ(FormatValue(r.Value().rows[0][0]), "20");
+}
+
+// `VACUUM` 과 달리 트랜잭션 안에서도 돌아야 합니다 — 읽기만 하기 때문입니다.
+TEST(CanonAnalyzeTest, RunsInsideATransactionUnlikeVacuum) {
+    TempDb tmp("analyzetxn");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY);").IsOk());
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?);",
+                                {Value{static_cast<int64_t>(i)}}).IsOk());
+    }
+
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    auto vac = db->Execute("VACUUM;");
+    EXPECT_TRUE(vac.IsError()) << "VACUUM 은 트랜잭션 안에서 거부되어야 합니다";
+    auto an = db->Execute("ANALYZE;");
+    EXPECT_TRUE(an.IsOk()) << "ANALYZE 는 읽기만 하므로 트랜잭션 안에서도 돌아야 합니다: "
+                           << an.Error();
+    ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
+
+    // 없는 표를 지목하면 분명히 거부해야 합니다.
+    auto bad = db->Execute("ANALYZE nosuchtable;");
+    EXPECT_TRUE(bad.IsError());
+    EXPECT_EQ(bad.Code(), ErrorCode::NotFound);
 }

@@ -63,6 +63,10 @@ int main(int argc, char** argv) {
         // `torn_page` 에서 fault_at 은 WAL 레코드 순번이 아니라 **디스크에 닿을
         // 바이트 수** 입니다. 섹터 한 장 · 4분의 1 · 반 — 세 자리에서 찢어 봅니다.
         {"torn_page", {512, 2048, 4096}},
+        // 같은 찢김을 `PageImage` 가 아니라 **이중 쓰기 버퍼** 가 되돌리는
+        // 쪽. 이 설정에서는 `PageImage` 가 아예 실리지 않으므로, 되돌릴
+        // 근거는 `<db>.cdb.dwb` 뿐입니다.
+        {"torn_page_dwb", {512, 2048, 4096}},
     };
 
     const auto base_dir = std::filesystem::temp_directory_path() / "canon_crash_suite";
@@ -76,6 +80,7 @@ int main(int argc, char** argv) {
             const auto db_path = (base_dir / (sp.scenario + "_" + std::to_string(fat) + ".cdb")).string();
             std::filesystem::remove(db_path, ec);
             std::filesystem::remove(db_path + ".wal", ec);
+            std::filesystem::remove(db_path + ".dwb", ec);
 
             const int wrc = RunCommand({worker_exe, db_path, sp.scenario, std::to_string(fat)});
             if (wrc == 0) {
@@ -86,14 +91,29 @@ int main(int argc, char** argv) {
 
             // Reopen DB (triggers ARIES WAL recovery) and cleanly close before byte-level invariant audit
             {
-                auto db_res = Database::Open(db_path);
+                DbConfig cfg;
+                if (sp.scenario == "torn_page_dwb") {
+                    cfg.torn_page_protection = TornPageProtection::DoubleWrite;
+                }
+                auto db_res = Database::Open(db_path, cfg);
                 if (db_res.IsError()) {
                     std::cerr << "FAIL: Reopen after crash failed (" << sp.scenario
                               << "@" << fat << "): " << db_res.Error() << "\n";
                     return 1;
                 }
                 auto db = std::move(db_res).Value();
-                if (sp.scenario == "torn_page") {
+                if (sp.scenario == "torn_page_dwb") {
+                    // 되돌린 장수를 셉니다. 0 이면 "찢기지 않았다" 거나
+                    // "되돌리기가 안 돌았다" 인데, 둘 다 이 시나리오가
+                    // 재려던 것을 재지 못한 것입니다.
+                    const auto st = db->Stats();
+                    if (st.torn_pages_repaired == 0) {
+                        std::cerr << "FAIL: torn_page_dwb repaired 0 pages (tear=" << fat
+                                  << ") - 이중 쓰기 되돌리기가 돌지 않았습니다" << std::endl;
+                        return 1;
+                    }
+                }
+                if (sp.scenario == "torn_page" || sp.scenario == "torn_page_dwb") {
                     // COUNT(*) 만으로는 모자랍니다. 찢긴 페이지를 복구가
                     // `PageImage` 로 되돌리고 그 위에 커밋된 UPDATE 를 다시
                     // 올렸는지 봐야 합니다 — 되돌리기만 하고 멈추면 여기서
@@ -141,6 +161,6 @@ int main(int argc, char** argv) {
 
     std::filesystem::remove_all(base_dir, ec);
     std::cout << "CRASH INJECTION SUITE PASSED (" << total_crashes_verified
-              << " crash points verified across 6 scenarios & 5 invariants)\n";
+              << " crash points verified across 7 scenarios & 5 invariants)\n";
     return 0;
 }

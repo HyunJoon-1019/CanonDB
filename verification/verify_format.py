@@ -1200,13 +1200,24 @@ def parse_wal(wal_path: str) -> Dict[str, Any]:
 # 0 으로 치환, 자리는 페이지 종류마다 다른 예약 바이트 -- 를 따릅니다.
 TUPLE_DATA_CHECKSUM_OFFSET = 36
 BTREE_CHECKSUM_OFFSET = 16
+# 버전 4 에서 들어온 두 자리. LobData 는 헤더의 예약 4바이트, Catalog 는
+# 헤더에 빈 4바이트가 없어서 페이지의 마지막 4바이트입니다.
+LOB_DATA_CHECKSUM_OFFSET = 16
+CATALOG_CHECKSUM_OFFSET = PAGE_SIZE - 4
 
 
-def page_checksum_offset(page_type: int) -> Optional[int]:
-    if page_type == 3:  # TupleData
+def page_checksum_offset(page_type: int, version: int) -> Optional[int]:
+    """종류마다 체크섬이 들어온 포맷 버전이 달라서 버전을 같이 받습니다.
+    버전을 모르면 '체크섬이 없던 파일의 0' 과 '체크섬 불일치' 를 가를 수
+    없습니다."""
+    if page_type == 3 and version >= 3:  # TupleData
         return TUPLE_DATA_CHECKSUM_OFFSET
-    if page_type in (4, 5):  # BTreeInternal, BTreeLeaf
+    if page_type in (4, 5) and version >= 3:  # BTreeInternal, BTreeLeaf
         return BTREE_CHECKSUM_OFFSET
+    if page_type == 7 and version >= 4:  # LobData
+        return LOB_DATA_CHECKSUM_OFFSET
+    if page_type == 2 and version >= 4:  # Catalog
+        return CATALOG_CHECKSUM_OFFSET
     return None
 
 
@@ -1217,22 +1228,29 @@ def compute_page_checksum(page: bytes, off: int) -> int:
 
 
 def verify_page_checksums(raw: bytes, hdr: FileHeader, warnings: List[str]) -> int:
-    """포맷 버전 3 부터 TupleData · BTree* 페이지는 자기 체크섬을 들고 있습니다.
-    이것이 찢긴 페이지(torn write)를 잡는 유일한 수단입니다 -- WAL 프레임 CRC 는
-    기록이 온전한지만 말해 주고, 그 기록을 적용받는 페이지가 온전한지는 말해
-    주지 않습니다. 버전 2 파일에는 체크섬이 없어 검사할 것이 없습니다."""
+    """포맷 버전 3 부터 TupleData · BTree* 페이지가, 버전 4 부터는 Catalog ·
+    LobData 까지 자기 체크섬을 들고 있습니다. 이것이 찢긴 페이지(torn write)를
+    잡는 유일한 수단입니다 -- WAL 프레임 CRC 는 기록이 온전한지만 말해 주고, 그
+    기록을 적용받는 페이지가 온전한지는 말해 주지 않습니다. 버전 2 파일에는
+    체크섬이 없어 검사할 것이 없습니다."""
     if hdr.version < 3:
         warnings.append(
             f"Format version {hdr.version}: data pages carry no checksum, "
             f"so a torn page write cannot be detected in this file"
         )
         return 0
+    if hdr.version == 3:
+        warnings.append(
+            "Format version 3: Catalog and LobData pages carry no whole-page "
+            "checksum; their headers (next_page_id above all) are covered by "
+            "nothing in this file"
+        )
     checked = 0
     for pid in range(1, hdr.page_count):
         page = raw[pid * PAGE_SIZE : (pid + 1) * PAGE_SIZE]
         if len(page) != PAGE_SIZE:
             raise ValueError(f"Short page {pid}")
-        off = page_checksum_offset(page[0])
+        off = page_checksum_offset(page[0], hdr.version)
         if off is None:
             continue
         stored = u32_le(page, off)
@@ -1340,7 +1358,10 @@ def verify_db(db_path: str, wal_path: Optional[str]) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "page_checksums": {
             "verified_pages": checksummed_pages,
-            "covered_types": ["TupleData", "BTreeInternal", "BTreeLeaf"],
+            "covered_types": (
+                ["TupleData", "BTreeInternal", "BTreeLeaf"]
+                + (["Catalog", "LobData"] if hdr.version >= 4 else [])
+            ),
         },
         "file_header": {
             "magic": hdr.magic,

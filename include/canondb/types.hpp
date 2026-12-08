@@ -259,8 +259,25 @@ struct QueryOutput {
     std::string message;
 };
 
+/// 찢긴 페이지(torn write)를 **되돌리는** 방법. 둘은 같은 일을 하는 **대안**
+/// 이지 보완이 아닙니다 — 둘 다 켜면 비용만 두 배이고 얻는 것이 없습니다.
+/// 체크섬(포맷 버전 3·4)은 둘과 무관하게 늘 켜져 있고, 찢긴 페이지를
+/// **지목만** 합니다. 되돌리는 것이 아래 둘입니다.
+enum class TornPageProtection : uint8_t {
+    /// 기본값. 체크포인트 구간 안에서 그 페이지를 처음 수정하기 직전에 8KB
+    /// 전체 이미지를 **WAL 에** 한 장 싣습니다 (`WalRecordType::PageImage`,
+    /// PostgreSQL 의 `full_page_writes`). 적재처럼 새 페이지만 만드는 작업에서는
+    /// 값이 `0` 이고, 이미 있는 페이지를 다시 더럽히는 쪽에서 WAL 이 늘어납니다.
+    PageImage = 0,
+    /// 페이지 이미지를 WAL 이 아니라 `<db>.cdb.dwb` 사이드카 파일에 묶음으로
+    /// 적고 제자리 쓰기를 뒤에 둡니다 (InnoDB 의 doublewrite). WAL 은 늘지
+    /// 않는 대신 페이지 쓰기가 2배이고 묶음마다 `fsync` 가 두 번입니다.
+    DoubleWrite = 1,
+};
+
 struct DbConfig {
     size_t buffer_pool_pages = 512; // 512 * 8KB = 4 MB buffer pool
+    TornPageProtection torn_page_protection = TornPageProtection::PageImage;
     bool sync_wal_on_commit = true;
     bool enable_prefetch = true;
     bool allow_corrupt_wal_truncation = false;
@@ -278,6 +295,9 @@ struct DbStats {
     uint64_t wal_bytes = 0;
     uint64_t committed_txns = 0;
     uint64_t aborted_txns = 0;
+    /// 이번에 열 때 이중 쓰기 버퍼가 되돌린 찢긴 페이지 장수
+    /// (`TornPageProtection::DoubleWrite` 일 때만 `0` 이 아닐 수 있습니다).
+    uint32_t torn_pages_repaired = 0;
 
     [[nodiscard]] double BufferHitRatio() const noexcept {
         const uint64_t total = buffer_hits + buffer_misses;
