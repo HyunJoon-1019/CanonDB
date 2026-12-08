@@ -4666,3 +4666,78 @@ TEST(CanonStatsDriftTest, AFailedStatementKeepsTheRowCount) {
     EXPECT_NE(plan.find("est_rows=15"), std::string::npos)
         << "실패한 문장 하나가 통계를 마지막 저장 시점으로 끌어내렸습니다:\n" << plan;
 }
+
+
+// 프리페치 묶기를 다시 쓴 자리를 거는 테스트입니다. 그 경로는 묶음(64행) 안의
+// 행을 **페이지 순서로** 읽고, 돌려줄 때는 **키 순서로** 되돌립니다. 그 되돌리기
+// 가 틀리면 범위 스캔이 뒤섞인 순서로 답하는데, 그건 `ORDER BY` 없는 질의라
+// 눈에 잘 안 띄는 종류의 틀림입니다.
+//
+// 세 가지를 같이 겁니다 — 키 오름차순, 보이지 않는 버전을 빼먹지도 넣지도
+// 않는 것, 그리고 `enable_prefetch` 를 끈 쪽과 **글자까지 같은 답** 인 것.
+// 마지막 줄이 중요합니다: 묶기 경로만 틀려도 끈 쪽과 갈라집니다.
+TEST(CanonRangeScanPrefetchTest, GroupingByPageStillAnswersInKeyOrder) {
+    TempDb tmp("rangeprefetch");
+
+    // CHAR(200) 이라 한 페이지에 서른 몇 행입니다. 400행이면 열 장이 넘고,
+    // 묶음 하나가 여러 페이지에 걸칩니다 — 묶기 경로가 실제로 돕니다.
+    const auto build = [&](Database& db) {
+        ASSERT_TRUE(db.Execute(
+            "CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, pad CHAR(200) NOT NULL);").IsOk());
+        ASSERT_TRUE(db.Execute("BEGIN;").IsOk());
+        // **순서를 섞어서** 넣습니다. 오름차순으로 넣으면 힙의 페이지 순서가
+        // 키 순서와 같아져서, 묶기가 아무것도 다시 세우지 않아도 답이 맞게
+        // 나옵니다 — 그러면 이 테스트는 장식입니다. 실제로 그렇게 두고
+        // 되돌리기를 빼 보니 통과했습니다. 181 과 400 은 서로 소라 아래
+        // 식은 1..400 을 한 번씩 지나가고, 키 1 이 뒤쪽 페이지에 앉습니다.
+        for (int i = 0; i < 400; ++i) {
+            const int64_t id = static_cast<int64_t>((i * 181) % 400 + 1);
+            ASSERT_TRUE(db.Execute("INSERT INTO t VALUES (?, ?);",
+                                   {Value{id}, Value{std::string("pad-payload")}}).IsOk());
+        }
+        ASSERT_TRUE(db.Execute("COMMIT;").IsOk());
+        // 세 행마다 하나를 지웁니다. 지운 버전은 힙에 남아 있으므로, 묶기
+        // 경로가 "보이지 않는 것" 을 제대로 걸러야 합니다.
+        ASSERT_TRUE(db.Execute("DELETE FROM t WHERE id % 3 = 0;").IsOk());
+    };
+
+    std::vector<int64_t> expected;
+    for (int i = 50; i <= 349; ++i) {
+        if (i % 3 != 0) expected.push_back(static_cast<int64_t>(i));
+    }
+
+    const auto run = [&](bool prefetch) {
+        std::vector<int64_t> got;
+        DbConfig cfg;
+        cfg.enable_prefetch = prefetch;
+        auto res = Database::Open(tmp.Path(), cfg);
+        EXPECT_TRUE(res.IsOk()) << res.Error();
+        auto db = std::move(res).Value();
+        auto q = db->Execute("SELECT id FROM t WHERE id BETWEEN 50 AND 349;");
+        EXPECT_TRUE(q.IsOk()) << q.Error();
+        for (const auto& row : q.Value().rows) {
+            got.push_back(std::get<int64_t>(row[0]));
+        }
+        db->Close();
+        return got;
+    };
+
+    {
+        auto res = Database::Open(tmp.Path());
+        ASSERT_TRUE(res.IsOk()) << res.Error();
+        auto db = std::move(res).Value();
+        build(*db);
+        db->Close();
+    }
+
+    const std::vector<int64_t> with_prefetch = run(true);
+    const std::vector<int64_t> without = run(false);
+
+    ASSERT_EQ(with_prefetch.size(), expected.size())
+        << "묶기 경로가 행을 빼먹거나 더했습니다";
+    EXPECT_TRUE(std::is_sorted(with_prefetch.begin(), with_prefetch.end()))
+        << "범위 스캔이 키 순서로 답하지 않았습니다 — 페이지 순서가 밖으로 샜습니다";
+    EXPECT_EQ(with_prefetch, expected);
+    EXPECT_EQ(with_prefetch, without)
+        << "프리페치를 켠 답과 끈 답이 다릅니다 — 묶기 경로만의 틀림입니다";
+}
