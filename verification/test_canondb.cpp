@@ -4488,7 +4488,9 @@ TEST(CanonAnalyzeTest, GivesNonUniquePointLookupsRealNdvInsteadOfAGuess) {
     EXPECT_EQ(FormatValue(r.Value().rows[0][0]), "20");
 }
 
-// `VACUUM` 과 달리 트랜잭션 안에서도 돌아야 합니다 — 읽기만 하기 때문입니다.
+// `VACUUM` 과 달리 트랜잭션 안에서도 돌아야 합니다. 데이타 페이지는
+// 전혀 쓰지 않고, 쓰는 것은 카탈로그 한 군데뿐이며 그리조차 받은 문장의
+// 트랜잭션에서 나가기 때문에 다른 DDL 과 같은 규칙을 따릅니다.
 TEST(CanonAnalyzeTest, RunsInsideATransactionUnlikeVacuum) {
     TempDb tmp("analyzetxn");
     auto res = Database::Open(tmp.Path());
@@ -4505,7 +4507,7 @@ TEST(CanonAnalyzeTest, RunsInsideATransactionUnlikeVacuum) {
     auto vac = db->Execute("VACUUM;");
     EXPECT_TRUE(vac.IsError()) << "VACUUM 은 트랜잭션 안에서 거부되어야 합니다";
     auto an = db->Execute("ANALYZE;");
-    EXPECT_TRUE(an.IsOk()) << "ANALYZE 는 읽기만 하므로 트랜잭션 안에서도 돌아야 합니다: "
+    EXPECT_TRUE(an.IsOk()) << "ANALYZE 는 트랜잭션 안에서도 돌아야 합니다: "
                            << an.Error();
     ASSERT_TRUE(db->Execute("COMMIT;").IsOk());
 
@@ -4513,4 +4515,53 @@ TEST(CanonAnalyzeTest, RunsInsideATransactionUnlikeVacuum) {
     auto bad = db->Execute("ANALYZE nosuchtable;");
     EXPECT_TRUE(bad.IsError());
     EXPECT_EQ(bad.Code(), ErrorCode::NotFound);
+}
+
+// 통계는 파일에 남아야 합니다. 메모리에만 두면 닫는 순간 사라져서, 다시 연
+// 뒤의 첫 질의는 매번 통계 없는 계획으로 되돌아갑니다. 명세 2.2 의 `TSTA` ·
+// `ISTA` 구역이 그것을 막습니다.
+TEST(CanonAnalyzeTest, StatsSurviveCloseAndReopen) {
+    TempDb tmp("analyzepersist");
+
+    {
+        auto res = Database::Open(tmp.Path());
+        ASSERT_TRUE(res.IsOk()) << res.Error();
+        auto db = std::move(res).Value();
+
+        ASSERT_TRUE(db->Execute(
+            "CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY, grp INT64 NOT NULL, pad CHAR(32) NOT NULL);")
+                        .IsOk());
+        for (int i = 0; i < 100; ++i) {
+            ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?, ?, ?);",
+                                    {Value{static_cast<int64_t>(i)},
+                                     Value{static_cast<int64_t>(i % 5)},
+                                     Value{std::string("aaaa")}})
+                            .IsOk());
+        }
+        ASSERT_TRUE(db->Execute("CREATE INDEX idx_grp ON t (grp);").IsOk());
+        // 옛 버전을 힙에 남겨 둡니다 — 통계가 사라지면 어림값이 300 으로
+        // 되돌아가므로, 사라졌는지 안 사라졌는지가 눈에 보입니다.
+        ASSERT_TRUE(db->Execute("UPDATE t SET pad = 'bbbb';").IsOk());
+        ASSERT_TRUE(db->Execute("UPDATE t SET pad = 'cccc';").IsOk());
+
+        ASSERT_TRUE(db->Execute("ANALYZE;").IsOk());
+        const std::string before = PlanTextOf(*db, "SELECT pad FROM t");
+        ASSERT_NE(before.find("est_rows=100"), std::string::npos) << before;
+        db->Close();
+    }
+
+    // 다시 엽니다. ANALYZE 를 **또 부르지 않습니다**.
+    auto res2 = Database::Open(tmp.Path());
+    ASSERT_TRUE(res2.IsOk()) << res2.Error();
+    auto db2 = std::move(res2).Value();
+
+    const std::string after = PlanTextOf(*db2, "SELECT pad FROM t");
+    EXPECT_NE(after.find("est_rows=100"), std::string::npos)
+        << "다시 연 뒤에도 표 통계가 살아 있어야 합니다 (없으면 버전 수 300 으로 돌아갑니다):\n"
+        << after;
+
+    const std::string idx_plan = PlanTextOf(*db2, "SELECT id FROM t WHERE grp = 3");
+    EXPECT_NE(idx_plan.find("est_rows=20"), std::string::npos)
+        << "다시 연 뒤에도 인덱스 통계(entry_count/ndv = 100/5)가 살아 있어야 합니다:\n"
+        << idx_plan;
 }

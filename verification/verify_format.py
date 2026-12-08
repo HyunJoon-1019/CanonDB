@@ -231,10 +231,11 @@ def read_len2_str(blob: bytes, off: int) -> Tuple[str, int]:
 
 def parse_catalog(
     raw: bytes, hdr: FileHeader, used_pages: Dict[int, str]
-) -> Tuple[int, int, List[TableSchema], List[IndexSchema], List[int]]:
+) -> Tuple[int, int, List[TableSchema], List[IndexSchema], List[int],
+           Dict[int, int], Dict[int, Tuple[int, int, int]]]:
     cat_pages: List[int] = []
     if hdr.catalog_page_id == INVALID_PAGE_ID:
-        return 1, 1, [], [], cat_pages
+        return 1, 1, [], [], cat_pages, {}, {}
 
     chunks: List[bytes] = []
     expected_total: Optional[int] = None
@@ -426,10 +427,62 @@ def parse_catalog(
             _, off = read_len2_str(blob, off)
             _, off = read_len2_str(blob, off)
 
+    # 선택 구역: 표 통계 ("TSTA" = 0x54535441 LE). `ANALYZE` 나 `VACUUM` 이 한
+    # 번도 돈 적 없는 파일에는 나타나지 않습니다. 명세 2.2 를 읽고 그대로 다시
+    # 구현한 것입니다 -- 구역은 적힌 순서대로 엿보아(peek) 소비하고, 새 구역은
+    # 반드시 맨 뒤에 붙습니다.
+    table_stats: Dict[int, int] = {}
+    if off + 8 <= len(blob) and u32_le(blob, off) == 0x54535441:
+        off += 4
+        tstat_cnt = u32_le(blob, off); off += 4
+        for _ in range(tstat_cnt):
+            if off + 12 > len(blob):
+                raise ValueError("Truncated TSTA entry in catalog blob")
+            tid = u32_le(blob, off); off += 4
+            table_stats[tid] = u64_le(blob, off); off += 8
+
+    # 선택 구역: 인덱스 통계 ("ISTA" = 0x49535441 LE).
+    index_stats: Dict[int, Tuple[int, int, int]] = {}
+    if off + 8 <= len(blob) and u32_le(blob, off) == 0x49535441:
+        off += 4
+        istat_cnt = u32_le(blob, off); off += 4
+        for _ in range(istat_cnt):
+            if off + 28 > len(blob):
+                raise ValueError("Truncated ISTA entry in catalog blob")
+            iid = u32_le(blob, off); off += 4
+            entry_count = u64_le(blob, off); off += 8
+            ndv = u64_le(blob, off); off += 8
+            null_count = u64_le(blob, off); off += 8
+            index_stats[iid] = (entry_count, ndv, null_count)
+
+    # 통계가 담겨 있으면 그 자체로 모순이 없는지 봅니다. 통계는 계획을 돕는
+    # 값이라 데이터와 어긋나도 답이 틀리지는 않지만(오래된 값일 수 있습니다),
+    # 아래 둘은 **어떤 시점에도 성립할 수 없는** 조합이라 직렬화 오류입니다.
+    for iid, (entry_count, ndv, null_count) in index_stats.items():
+        if ndv > entry_count:
+            raise ValueError(
+                f"Index {iid} stats: ndv={ndv} exceeds entry_count={entry_count}"
+            )
+        if entry_count > 0 and ndv == 0:
+            raise ValueError(
+                f"Index {iid} stats: entry_count={entry_count} but ndv=0"
+            )
+
+    # 통계는 자기가 가리키는 표/인덱스가 같은 blob 안에 있어야 합니다. 없다면
+    # `DROP` 이 통계를 데려가지 못한 것이고, 그건 새는 자리입니다.
+    known_tids = {t.table_id for t in tables}
+    for tid in sorted(table_stats):
+        if tid not in known_tids:
+            raise ValueError(f"TSTA holds stats for table_id={tid}, which the catalog does not define")
+    known_iids = {i.index_id for i in indexes}
+    for iid in sorted(index_stats):
+        if iid not in known_iids:
+            raise ValueError(f"ISTA holds stats for index_id={iid}, which the catalog does not define")
+
     if off != len(blob):
         raise ValueError(f"Catalog blob trailing unconsumed bytes: parsed={off}, total={len(blob)}")
 
-    return cat_next_table_id, cat_next_index_id, tables, indexes, cat_pages
+    return cat_next_table_id, cat_next_index_id, tables, indexes, cat_pages, table_stats, index_stats
 
 
 def read_lob_chain(
@@ -1282,7 +1335,15 @@ def verify_db(db_path: str, wal_path: Optional[str]) -> Dict[str, Any]:
     # 비트맵이 이상하다" 같은 2차 증상으로 보고되지 않고 원인으로 보고됩니다.
     checksummed_pages = verify_page_checksums(raw, hdr, warnings)
 
-    cat_next_tid, cat_next_iid, tables, indexes, cat_pages = parse_catalog(raw, hdr, used_pages)
+    (
+        cat_next_tid,
+        cat_next_iid,
+        tables,
+        indexes,
+        cat_pages,
+        table_stats,
+        index_stats,
+    ) = parse_catalog(raw, hdr, used_pages)
     if cat_next_tid != hdr.next_table_id:
         warnings.append(
             f"FileHeader next_table_id={hdr.next_table_id} != Catalog next_table_id={cat_next_tid}"
@@ -1407,6 +1468,13 @@ def verify_db(db_path: str, wal_path: Optional[str]) -> Dict[str, Any]:
             for t in tables
         ],
         "indexes": index_data,
+        "persisted_stats": {
+            "tables": {str(tid): {"row_count": rc} for tid, rc in sorted(table_stats.items())},
+            "indexes": {
+                str(iid): {"entry_count": ec, "ndv": nd, "null_count": nc}
+                for iid, (ec, nd, nc) in sorted(index_stats.items())
+            },
+        },
         "warnings": warnings,
     }
 
@@ -1550,7 +1618,12 @@ def run_self_test(cli_path: str) -> None:
         for k in range(-425, 425):
             lines.append(f"INSERT INTO split_int VALUES ({k}, 'key-{k:+05d}');")
         lines.append("COMMIT;")
+        # 먼저 ANALYZE 로 temp_hole 통계까지 심어 놓고 그 표를 떨굽니다. 그러면
+        # "떨군 표의 통계가 카탈로그에 남는가" 를 이 검증기가 직접 봅니다 --
+        # 남으면 parse_catalog 가 TSTA/ISTA 의 고아 항목으로 거부합니다.
+        lines.append("ANALYZE;")
         lines.append("DROP TABLE temp_hole;")  # creates middle Free pages in free_page_head chain
+        lines.append("ANALYZE;")
 
         sql_script = "\n".join(lines) + "\n"
         res = subprocess.run(
@@ -1573,6 +1646,24 @@ def run_self_test(cli_path: str) -> None:
             raise AssertionError("Expected multi-node BTree split on __uniq_split_int_name")
         if not parsed["free_pages"]:
             raise AssertionError("Expected non-empty free_pages after dropping middle table temp_hole")
+
+        # ANALYZE 가 심은 통계가 파일 안에 실제로 들어갔는지 (명세 2.2 의
+        # TSTA/ISTA 구역) 봅니다. 엔진을 거치지 않고 바이트에서 읽은 값입니다.
+        tid_by_name = {t["name"]: t["table_id"] for t in parsed["tables"]}
+        pstats = parsed["persisted_stats"]
+        if not pstats["tables"] or not pstats["indexes"]:
+            raise AssertionError(f"ANALYZE 뒤인데 통계 구역이 비어 있습니다: {pstats}")
+        split_tid = str(tid_by_name["split_int"])
+        if split_tid not in pstats["tables"]:
+            raise AssertionError(f"split_int 통계가 없습니다: {pstats['tables']}")
+        if pstats["tables"][split_tid]["row_count"] != 850:
+            raise AssertionError(
+                f"split_int row_count={pstats['tables'][split_tid]['row_count']}, 850 이어야 합니다"
+            )
+        pk_iid = str(parsed["indexes"]["__pk_split_int_id"]["index_id"])
+        pk_stats = pstats["indexes"].get(pk_iid)
+        if pk_stats is None or pk_stats["entry_count"] != 850 or pk_stats["ndv"] != 850:
+            raise AssertionError(f"__pk_split_int_id 통계가 유일 키답지 않습니다: {pk_stats}")
 
         # Cross-check decoded row values directly against SQL SELECT output
         tmap = {t["name"]: t for t in parsed["tables"]}
@@ -1644,6 +1735,7 @@ def run_self_test(cli_path: str) -> None:
         print(
             f"SELF-TEST PASSED: all_types+split+free_pages={len(parsed['free_pages'])}, "
             f"__uniq_split_int_name nodes={parsed['indexes']['__uniq_split_int_name']['total_nodes']}, "
+            f"persisted_stats tables={len(pstats['tables'])} indexes={len(pstats['indexes'])}, "
             f"WAL frames={wal_parsed['frame_count']} ({sorted(types_seen)}), "
             f"warnings={len(parsed['warnings'])}"
         )

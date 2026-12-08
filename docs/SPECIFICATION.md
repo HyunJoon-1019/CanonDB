@@ -100,11 +100,14 @@ C++ 구조체 자연 정렬(8바이트 정렬) 기준 **`sizeof(FileHeaderPage) 
 | `CDEF` | `0x43444546` | `46 45 44 43` | `table_id(4)`, `col_idx(2)`, `expr_sql(len2 + bytes)` |
 | `CHKC` | `0x43484B43` | `43 4B 48 43` | `table_id(4)`, `name(len2 + bytes)`, `expr_sql(len2 + bytes)` |
 | `VIEW` | `0x56494557` | `57 45 49 56` | `name(len2 + bytes)`, `select_sql(len2 + bytes)` |
+| `TSTA` | `0x54535441` | `41 54 53 54` | `table_id(4)`, `row_count(8)` |
+| `ISTA` | `0x49535441` | `41 54 53 49` | `index_id(4)`, `entry_count(8)`, `ndv(8)`, `null_count(8)` |
 
 - **마커는 `uint32_t` 리틀엔디언으로 기록됩니다.** 표의 네 글자 표기는 그 상수를 빅엔디언으로 읽었을 때의 ASCII 이고, 실제 디스크 바이트는 뒤집혀 있습니다. 헥스 덤프에서 `FKEY` 구역은 `YEKF` 로 보입니다. 덤프를 직접 읽을 때 걸리기 쉬운 지점입니다.
 - **`CMPX`** 는 컬럼이 2개 이상인 복합 인덱스만 담습니다. 단일 컬럼 인덱스는 필수 구역의 `col_idx` 로 충분하므로 여기에 나타나지 않습니다. 복합 인덱스의 키 파트 타입은 이 구역의 `col_idx` 로 테이블 스키마를 되짚어 복원합니다.
 - **`FKOD`** 는 `on_delete` 가 기본값(`0 = RESTRICT`)이 **아닌** 외래 키만 담습니다(`1 = CASCADE`, `2 = SET NULL`). `FKEY` 구역에 있지만 `FKOD` 에 없는 외래 키는 `RESTRICT` 입니다. `fk_idx` 는 해당 테이블의 `FKEY` 등장 순서를 가리키는 인덱스입니다.
 - **`CDEF`** 는 `DEFAULT` 식이 비어 있지 않은 컬럼만 담습니다.
+- **`TSTA` · `ISTA`** 는 `ANALYZE` 나 `VACUUM` 이 거둬서 `stats.valid` 가 켜진 표·인덱스만 담습니다. 한 번도 거둔 적 없는 데이터베이스에는 나타나지 않으므로, 그런 파일은 이 구역이 없던 때와 바이트까지 같습니다. 담는 값은 계획기를 돕는 **어림값** 이라 오래되어도 질의의 답을 바꾸지 않습니다. 그러나 **`ndv > entry_count`** 와 **`entry_count > 0` 인데 `ndv == 0`** 은 어떤 시점에도 성립할 수 없는 조합이라 직렬화 오류로 봅니다. 표나 인덱스를 떨구면 그 통계도 같이 없어지므로, 카탈로그가 정의하지 않는 번호의 통계가 남아 있으면 그것만으로 오류입니다.
 
 #### 선택 구역을 읽는 규칙과 그 함정
 
@@ -565,9 +568,10 @@ row_stride = 24 (MvccHeader) + null_bitmap_bytes + payload_bytes
   - `ALTER TABLE <tbl> ADD COLUMN <col> <TYPE> [NOT NULL] [DEFAULT <lit>]`, `ALTER TABLE <tbl> DROP COLUMN <col>`, `ALTER TABLE <tbl> RENAME COLUMN <old> TO <new>`
   - `DROP TABLE [IF EXISTS] <tbl>`, `DROP INDEX [IF EXISTS] <idx>`, `DROP VIEW <view>` (`IF EXISTS` 미지원), `TRUNCATE [TABLE] <tbl>`
 - **유지보수**: `VACUUM`, `ANALYZE [<table>]`, `CHECKPOINT`
-  - `ANALYZE` 는 표 행수와 인덱스 엔트리·NDV·NULL 수를 **읽어서만** 모읍니다 — 페이지를 쓰지도, WAL 에 적지도, 죽은 버전을 걷어내지도 않습니다. 그래서 `VACUUM` 과 달리 **트랜잭션 안에서도 돌아갑니다**. `ANALYZE` 는 모든 표, `ANALYZE t` 는 그 표 하나입니다.
+  - `ANALYZE` 는 표 행수와 인덱스 엔트리·NDV·NULL 수를 모읍니다. 데이터 페이지는 읽기만 하고, 쓰는 것은 모은 값을 담은 **카탈로그 한 군데** 뿐입니다. 그 쓰기는 다른 DDL 과 똑같이 받은 문장의 트랜잭션에서 나가므로 `VACUUM` 과 달리 **트랜잭션 안에서도 돌아갑니다**. `ANALYZE` 는 모든 표, `ANALYZE t` 는 그 표 하나입니다.
   - 세는 기준은 `TupleHeap::ScanVisible` 입니다 — **읽기 전용 스냅샷에서 보이는 행**. 통계가 없을 때 계획기가 쓰는 어림값은 힙 체인을 훑어 `alive_count` 를 더한 것으로, 그것은 살아 있는 **버전** 수입니다. MVCC `UPDATE` 가 옛 버전을 남기므로 100행을 두 번 갱신하면 어림값은 `300` 이고, `ANALYZE` 한 번이면 `100` 이 됩니다.
-  - **통계는 카탈로그에 직렬화되지 않습니다** — 메모리에만 올라가므로 닫으면 사라지고, 다음에 열면 다시 어림값으로 시작합니다. `VACUUM` 이 모은 통계도 전부터 그랬습니다. 통계를 파일에 남기는 것은 카탈로그 블롭에 선택 구역 하나를 더하는 별개의 일이라 여기서는 하지 않았습니다.
+  - 모은 통계는 카탈로그 블롭의 선택 구역 `TSTA` · `ISTA`(§2.2) 로 **파일에 남습니다** — 닫고 다시 열어도 살아 있고, 다시 연 뒤의 첫 질의부터 그 값으로 계획합니다. `VACUUM` 이 모은 통계도 같은 자리에 들어갑니다.
+  - **통계는 저절로 늙습니다.** `INSERT` · `UPDATE` · `DELETE` 는 `stats.valid` 를 끄지 않으므로, 한 번 심은 값은 다음 `ANALYZE` 나 `VACUUM` 까지 그대로 남아 데이터와 벌어집니다. 어림값이라 답이 틀리지는 않지만 계획이 나빠질 수 있습니다 — SQLite 의 `ANALYZE` 와 PostgreSQL 의 수동 `ANALYZE` 도 같은 규칙입니다. 자동으로 다시 거두는 장치(PostgreSQL 의 autovacuum 같은 것)는 없습니다.
   - 전에는 통계를 켜는 길이 `VACUUM` 하나뿐이었습니다 — 계획을 돕는 값을 얻으려고 죽은 버전을 걷어내고 WAL 을 자르고 파일을 줄이는 **쓰기 작업** 을 같이 해야 했고, 트랜잭션 안에서는 아예 할 수 없었습니다. 두 문장이 같은 함수(`CollectStatsForTable`)를 씁니다.
 - **DML**: `INSERT INTO <tbl> [(cols...)] VALUES (...), ...`, `UPDATE <tbl> SET col = <expr>, ... [WHERE <pred>]`, `DELETE FROM <tbl> [WHERE <pred>]`
 - **질의**: `[WITH <name> [(cols...)] AS (<SELECT ...>) [, ...]] SELECT [DISTINCT] <item>, ... [FROM <tbl> [alias] [<join> ...]] [WHERE <pred>] [GROUP BY <cols>] [HAVING <pred>] [UNION ALL SELECT ...] [ORDER BY <col1> [ASC|DESC], ...] [LIMIT <n>] [OFFSET <m>]`, `EXPLAIN <SELECT ...>`
