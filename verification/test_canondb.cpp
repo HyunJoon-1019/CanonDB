@@ -4565,3 +4565,104 @@ TEST(CanonAnalyzeTest, StatsSurviveCloseAndReopen) {
         << "다시 연 뒤에도 인덱스 통계(entry_count/ndv = 100/5)가 살아 있어야 합니다:\n"
         << idx_plan;
 }
+
+
+// 통계를 켜 둔 뒤 행이 들고 나면 `row_count` 가 따라 움직입니다. 그런데
+// `ROLLBACK` 은 미커밋 DDL 을 되돌리려고 카탈로그를 디스크에서 다시 읽고,
+// 그때 **마지막 저장 이후의 증감이 통째로 날아갔습니다.** 15행인 표가
+// est_rows=10 으로 내려앉습니다 — 되돌린 트랜잭션이 건드리지도 않은 값입니다.
+TEST(CanonStatsDriftTest, RollbackKeepsTheRowCountItDidNotTouch) {
+    TempDb tmp("statsrollback");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY);").IsOk());
+    for (int i = 1; i <= 10; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?);", {Value{static_cast<int64_t>(i)}}).IsOk());
+    }
+    // ANALYZE 가 통계를 켜고 그 값을 파일에 적습니다 (row_count = 10).
+    ASSERT_TRUE(db->Execute("ANALYZE;").IsOk());
+
+    // 커밋된 INSERT 다섯 건은 `row_count` 를 따라 올립니다. 아직 파일에는
+    // 안 나갔습니다 — 카탈로그를 저장할 이유가 없었으니까요.
+    for (int i = 11; i <= 15; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?);", {Value{static_cast<int64_t>(i)}}).IsOk());
+    }
+    ASSERT_NE(PlanTextOf(*db, "SELECT id FROM t").find("est_rows=15"), std::string::npos)
+        << PlanTextOf(*db, "SELECT id FROM t");
+
+    // 상관없는 트랜잭션 하나를 되돌립니다.
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (99);").IsOk());
+    ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+
+    auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+    ASSERT_EQ(FormatValue(cnt.Value().rows[0][0]), "15");
+
+    const std::string plan = PlanTextOf(*db, "SELECT id FROM t");
+    EXPECT_NE(plan.find("est_rows=15"), std::string::npos)
+        << "ROLLBACK 이 되돌리지도 않은 다섯 행의 통계를 버렸습니다:\n" << plan;
+}
+
+// 위의 반대 방향 보험입니다. 되돌린 트랜잭션이 올린 몫은 **남으면 안 됩니다.**
+// 이 줄이 없으면 "되돌릴 때 카탈로그를 다시 읽지 않는다" 로 위를 통과시킬 수
+// 있는데, 그러면 미커밋 삽입이 통계에 영원히 남습니다.
+TEST(CanonStatsDriftTest, ARolledBackInsertDoesNotInflateTheRowCount) {
+    TempDb tmp("statsrollbackup");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY);").IsOk());
+    for (int i = 1; i <= 10; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?);", {Value{static_cast<int64_t>(i)}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("ANALYZE;").IsOk());
+
+    ASSERT_TRUE(db->Execute("BEGIN;").IsOk());
+    for (int i = 11; i <= 40; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?);", {Value{static_cast<int64_t>(i)}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("ROLLBACK;").IsOk());
+
+    auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+    ASSERT_EQ(FormatValue(cnt.Value().rows[0][0]), "10");
+
+    const std::string plan = PlanTextOf(*db, "SELECT id FROM t");
+    EXPECT_NE(plan.find("est_rows=10"), std::string::npos)
+        << "되돌린 삽입 30건이 통계에 남았습니다:\n" << plan;
+}
+
+// 같은 자리를 **실패한 문장** 도 지납니다 — 실패하면 그 문장의 트랜잭션을
+// 되돌리고 카탈로그를 다시 읽기 때문입니다. 제약 위반 한 번으로 통계가
+// 마지막 저장 시점으로 끌려가면 안 됩니다.
+TEST(CanonStatsDriftTest, AFailedStatementKeepsTheRowCount) {
+    TempDb tmp("statsfailstmt");
+    auto res = Database::Open(tmp.Path());
+    ASSERT_TRUE(res.IsOk()) << res.Error();
+    auto db = std::move(res).Value();
+
+    ASSERT_TRUE(db->Execute("CREATE TABLE t (id INT64 NOT NULL PRIMARY KEY);").IsOk());
+    for (int i = 1; i <= 10; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?);", {Value{static_cast<int64_t>(i)}}).IsOk());
+    }
+    ASSERT_TRUE(db->Execute("ANALYZE;").IsOk());
+    for (int i = 11; i <= 15; ++i) {
+        ASSERT_TRUE(db->Execute("INSERT INTO t VALUES (?);", {Value{static_cast<int64_t>(i)}}).IsOk());
+    }
+
+    // 이미 있는 키 — 거부되어야 합니다.
+    auto dup = db->Execute("INSERT INTO t VALUES (3);");
+    ASSERT_TRUE(dup.IsError());
+
+    auto cnt = db->Execute("SELECT COUNT(*) FROM t;");
+    ASSERT_TRUE(cnt.IsOk()) << cnt.Error();
+    ASSERT_EQ(FormatValue(cnt.Value().rows[0][0]), "15");
+
+    const std::string plan = PlanTextOf(*db, "SELECT id FROM t");
+    EXPECT_NE(plan.find("est_rows=15"), std::string::npos)
+        << "실패한 문장 하나가 통계를 마지막 저장 시점으로 끌어내렸습니다:\n" << plan;
+}
